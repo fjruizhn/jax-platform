@@ -1,0 +1,358 @@
+# Fase 0 · Actualizar el par de la Oficina — plan de implementación (jax-platform)
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** Que la Oficina Virtual pase a un release nuevo del par (jax-platform + JAX) con respaldo previo probado, migración, re-aprovisionamiento y vuelta atrás definida. Hoy el instalador rechaza cualquier release distinto.
+
+**Architecture:** Un activador root propio de la Oficina, gemelo del clásico (`ops/migration/activate-platform-pair-release.sh`), que escribe el diario `axioma.pair-activation/v1` que el lanzador de la Oficina ya exige (`ops/virtualoffice/office-pair-exec.py:57-77`). Reutiliza sin cambiarlos la unidad de migración, el aprovisionador y los instaladores de los trabajadores; al instalador del par se le añade `--stage-only` y al instalador base una fase `upgrade`. Antes de parar nada: respaldo con restauración probada. Cada actualización se ensaya ida y vuelta en un clon antes de tocar producción.
+
+**Tech Stack:** bash y python3 estándar (sin dependencias nuevas), systemd, Docker (`mariadb:12.3.3`), pytest (las pruebas de este plan no necesitan base de datos; las de punta a punta piden `sudo -n` y se saltan si no hay).
+
+**Spec:** `docs/superpowers/specs/2026-12-27-admin-general-oficina-design.md` (§13 fase 0; §4.4 brechas; §9.3 qué se puede revertir sin restaurar).
+
+## Global Constraints
+
+- Rutas fijas: `ROOT=/opt/axioma-office-pair`, `SELECTION=/etc/axioma-office/platform-pair-selection.json`, `SOURCE_ROOT=/opt/jax-platform-pair/releases`, `STATE_ROOT=/etc/axioma-office`, identidad de la base en `/etc/axioma-office/mariadb/compose.env` (`OFFICE_DB_SERVER_ID`).
+- El diario `ROOT/activation-journal.json` tiene schema `axioma.pair-activation/v1` y **exactamente** las claves `schema,state,previous_selection_b64,previous_current,target_release,target_manifest_sha256,target_selection_sha256`; `state` solo `PRE_DDL` o `DDL_STARTED`. Con más o menos claves el lanzador muere; con `PRE_DDL` ningún proceso de la Oficina arranca.
+- Archivo de selección: `root:root 0644`, exactamente 4 claves, bytes `json.dumps(..., separators=(',',':')) + '\n'`.
+- El lanzador retiene `LOCK_SH` de `ROOT/.runtime.lock` toda su vida: `LOCK_EX` solo se toma con las unidades paradas y con espera limitada.
+- Migrador: se vuelve a correr con `systemctl stop axioma-office-migrate.service` y luego `start`; éxito = `ActiveState=active`, `SubState=exited`, `MainPID=0`, `Result=success`. Nunca se invoca su módulo a mano en producción.
+- Aprovisionador de la Oficina: `--env /etc/axioma-office/deployment.env --state-root /etc/axioma-office --admin-transport /usr/local/libexec/axioma-office-mariadb-admin --skip-os-identities --measured-grantee-host HOST`.
+- Salud medida el 28-dic contra `172.16.20.5:8081`: `GET /api/apariencia` → 200; `GET /api/health` → 404 (no usar); `GET /api/virtual-office/session` sin credenciales → 401. `OFFICE_BACKEND_BIND` y `OFFICE_BACKEND_PORT` se leen de `/etc/axioma-office/runtime.env`.
+- `axioma-office-delivery.service` tiene `Requires=axioma-office-migrate.service` y su temporizador dispara cada 30 s: el activador para **primero** el temporizador, o la unidad de migración arrancará sola en plena ventana.
+- Volcado de la base: contenedor `axioma-office-mariadb`, contraseña raíz solo dentro del contenedor (`MYSQL_PWD="$(cat /run/secrets/office_mariadb_root_password)"`), nunca en argumentos, registros ni salidas. Redactor idéntico al de `claude-skills/bin/backup-hall9000.sh`: `\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}` → `<HASH-REDACTADO-EN-EL-BACKUP>`.
+- El activador no ejecuta Git ni código del release: solo los instaladores ya auditados, tomados de `--source` (copia exacta root del SHA revisado).
+- `ops/migration/activate-platform-pair-release.sh` no se modifica (lo fijan `backend/tests/test_platform_pair_activation_contract.py:15-24`). El runbook de la Oficina no puede contener los literales `sudo /usr/local/libexec/activate-platform-pair-release.sh` ni `sudo /usr/local/libexec/bootstrap-pair-predecessor.py` (`backend/tests/test_office_pair_install.py:59-60`).
+- CI (`.github/workflows/policy.yml`, archivo reservado): con base `PISO_PASSED = 3987` y `MAX_SKIPS = 1`; sin base `JAX_CI_MIN_PASSED: "2446"`; Vitest exacto 1581 (este plan no toca frontend).
+- En comentarios de código escribir «OP 531» (sin almohadilla: el escáner de contraste lee `#NNN` como color). Comentarios en inglés, como el resto de `ops/`; runbook en español. Commits con `Co-Authored-By: GLM <noreply@z.ai>`.
+- Rama `admin-general-oficina`, worktree `~/wt/oficina-admin`. El checkout `~/jax-platform` está en otra rama: no tocarlo.
+
+## Review Focus
+
+1. Corte de luz tras publicar la selección y antes de `DDL_STARTED`: al volver atrás, el activador devuelve la selección anterior, y mientras tanto ningún proceso de la Oficina puede arrancar. → Tarea 4, pruebas 2 y 3.
+2. El migrador falla a mitad (DDL ya confirmado): la Oficina queda abajo, el diario se queda en `DDL_STARTED`, reintentar con otro release se niega, y la vuelta atrás no pierde el diario (lo aparta y lo conserva) ni arranca nada hasta que el release anterior está sano. → Tarea 4, pruebas 4, 5, 6 y 7.
+3. El volcado trae un hash de contraseña con un prefijo poco común (`$2y$`): el respaldo se niega y no escribe el archivo. → Tarea 1, pruebas 3 y 4.
+4. El contenedor de prueba de restauración no se puede quitar: salida distinta de cero con el nombre del contenedor en el error; nunca queda corriendo en silencio. → Tarea 1, pruebas 6 y 8.
+5. Un par construido con predecesores equivocados: se rechaza antes de parar nada. → Tarea 4, prueba 8.
+
+---
+
+### Task 1: Respaldo de la base con restauración probada
+
+**Files:**
+- Create: `ops/virtualoffice/office-db-backup.py`
+- Create: `ops/virtualoffice/tests/office-db-backup-disposable.sh`
+- Test: `backend/tests/test_office_db_backup.py`
+
+**Interfaces:**
+- Produce: guion root `axioma-office-db-backup --output-dir DIR [--container NOMBRE] [--compose-env ARCHIVO] [--image IMAGEN]` → salida 0 y **una línea JSON** en stdout con las claves `dump, sha256, bytes, tables, routines, triggers, restore_test, server_id, finished_at`; el mismo JSON queda en `DIR/receipt.json`. Cualquier otro caso: salida 1, mensaje `office backup refused: <motivo>` en stderr y **ningún archivo escrito en DIR**.
+- Consumes (Tarea 4): el activador lo invoca con `--output-dir /srv/jax-data/respaldo-oficina/pre-upgrade/<UTC>-<sha8>`.
+
+- [ ] **Step 1: Write the failing tests** en `backend/tests/test_office_db_backup.py`. Cargar el módulo con `importlib.util.spec_from_file_location` (patrón de `test_office_pair_install.py:104-106`). Fixtures: `fake_docker` escribe un guion python en `tmp_path/bin/docker` que registra cada `sys.argv[1:]` en un registro y responde según el subcomando, guionado por atributos: `dump_bytes`, `live_before`, `live_after`, `restored`, `server_id`, `import_fails`, `leftover_after_rm`; expone `calls() -> list[list[str]]`. `rig` aplica `monkeypatch` de `module.DOCKER`, `module.COMPOSE_ENV` (un temporal con `OFFICE_DB_SERVER_ID=771`), `module.os.geteuid -> 0`, fija `fake_docker.server_id = "771"` y crea `out` (`tmp_path/"out"`, modo `0700`).
+
+```python
+def test_dump_command_never_puts_the_password_in_argv(rig):
+    rig.module.dump(rig.module.CONTAINER)
+    argv = rig.fake.calls()[0]
+    assert "mariadb-dump" in argv and "-uroot" in argv
+    assert "/run/secrets/office_mariadb_root_password" in " ".join(argv)
+    assert not any("PASSWORD=" in a for a in argv)
+
+def test_redaction_leaves_no_bcrypt_hash(rig):
+    m = rig.module
+    data = b"a $2b$12$" + b"a" * 53 + b" b $2y$31$" + b"." * 53 + b" c $2a$04$" + b"/" * 53
+    clean, remaining = m.redact(data)
+    assert remaining == 0 and m.HASH.search(clean) is None and clean.count(m.REDACTED) == 3
+
+def test_truncated_dump_is_refused(rig):
+    rig.fake.dump_bytes = b"CREATE TABLE t (i INT);\n"
+    with pytest.raises(rig.module.BackupError, match="dump is incomplete"):
+        rig.module.main(["--output-dir", str(rig.out)])
+    assert list(rig.out.iterdir()) == []
+
+def test_hash_that_survives_redaction_fails_closed(rig, monkeypatch):
+    monkeypatch.setattr(rig.module, "redact", lambda data: (data, 1))
+    with pytest.raises(rig.module.BackupError, match="password hash was not redacted"):
+        rig.module.main(["--output-dir", str(rig.out)])
+    assert list(rig.out.iterdir()) == []
+
+def test_restore_requires_every_count_within_live_bounds(rig):
+    rig.fake.live_before = {"table:jax_users": 5, "table:facts": 10, "routines": 7, "triggers": 54}
+    rig.fake.live_after = {"table:jax_users": 6, "table:facts": 10, "routines": 7, "triggers": 54}
+    rig.fake.restored = {"table:jax_users": 4, "table:facts": 10, "routines": 7, "triggers": 54}
+    with pytest.raises(rig.module.BackupError, match="table:jax_users"):
+        rig.module.main(["--output-dir", str(rig.out)])
+    rig.fake.restored = {"table:jax_users": 5, "table:facts": 10, "routines": 7, "triggers": 54}
+    assert rig.module.main(["--output-dir", str(rig.out)]) == 0
+
+def test_restore_container_is_removed_even_when_import_fails(rig):
+    rig.fake.import_fails = True
+    with pytest.raises(rig.module.BackupError, match="restore test failed"):
+        rig.module.restore_test(b"-- Dump completed on x\n")
+    assert any("rm" in c and "-f" in c for c in rig.fake.calls())
+
+def test_server_identity_mismatch_is_refused(rig):
+    rig.fake.server_id = "772"
+    with pytest.raises(rig.module.BackupError, match="server identity differs"):
+        rig.module.main(["--output-dir", str(rig.out)])
+    assert list(rig.out.iterdir()) == []
+
+def test_restore_container_leftover_is_reported(rig):
+    rig.fake.leftover_after_rm = True
+    with pytest.raises(rig.module.BackupError, match="axioma-office-restore-test-"):
+        rig.module.restore_test(b"-- Dump completed on x\n")
+
+def test_receipt_is_json_with_sha256(rig, capsys):
+    rig.fake.live_before = rig.fake.live_after = rig.fake.restored = {"table:jax_users": 5, "routines": 7, "triggers": 54}
+    assert rig.module.main(["--output-dir", str(rig.out)]) == 0
+    receipt = json.loads((rig.out / "receipt.json").read_text(encoding="utf-8"))
+    assert json.loads(capsys.readouterr().out.strip().splitlines()[-1]) == receipt
+    assert receipt["restore_test"] == "ok" and receipt["server_id"] == 771
+    assert receipt["sha256"] == hashlib.sha256(Path(receipt["dump"]).read_bytes()).hexdigest()
+    assert Path(receipt["dump"]).stat().st_mode & 0o777 == 0o600
+```
+
+- [ ] **Step 2: Run test to verify it fails** — `cd backend && python -m pytest tests/test_office_db_backup.py -q` → ERROR (el módulo no existe).
+- [ ] **Step 3: Implement `ops/virtualoffice/office-db-backup.py`** (`#!/usr/bin/python3 -I`, solo stdlib). Constantes `CONTAINER='axioma-office-mariadb'`, `COMPOSE_ENV=Path('/etc/axioma-office/mariadb/compose.env')`, `IMAGE='mariadb:12.3.3'`, `DOCKER='docker'`, `HASH=re.compile(rb"\$2[aby]\$\d{2}\$[./A-Za-z0-9]{53}")`, `REDACTED=b'<HASH-REDACTADO-EN-EL-BACKUP>'`; `class BackupError(RuntimeError)`. Firmas: `admin(container: str, sql: str) -> str` (SQL por stdin; `mariadb -uroot --batch --skip-column-names`, contraseña leída del secreto dentro del contenedor), `dump(container: str) -> bytes` (`--single-transaction --quick --routines --triggers --events --hex-blob --default-character-set=utf8mb4 axioma_office`), `redact(data: bytes) -> tuple[bytes, int]`, `counts(container: str) -> dict[str, int]` (una clave `table:<nombre>` por tabla base con su `COUNT(*)`, más `routines` y `triggers`), `restore_test(data: bytes, image: str = IMAGE) -> dict[str, int]` (contenedor `axioma-office-restore-test-<pid>-<epoch>` con `--network none`, datadir en tmpfs y contraseña aleatoria entregada por `--env-file` de un temporal 0600; importa en una base `axioma_office`; en `finally` hace `docker rm -f` y comprueba con `docker ps -aq --filter name=^<nombre>$` que ya no existe), `verify_restore(restored: dict, before: dict, after: dict) -> None` (toda clave de `after` presente en `restored` con `before[k] <= restored[k] <= after[k]`; `routines` y `triggers` iguales), `write(data: bytes, output_dir: Path, now: datetime) -> tuple[Path, str]`, `main(argv=None) -> int`. `main`: exige euid 0; `output_dir` existente, sin enlaces en su ruta, `root:root` y modo `0700`; `@@server_id` igual a `OFFICE_DB_SERVER_ID`; escribe solo al final, cuando la restauración ya pasó (`axioma_office-<UTC YYYYmmddTHHMMSSZ>.sql` en 0600, su `.sha256`, `receipt.json`).
+- [ ] **Step 4: Run test to verify it passes** — mismo comando → 9 PASAN.
+- [ ] **Step 5: Write the real drill** `ops/virtualoffice/tests/office-db-backup-disposable.sh` (root; salida 77 si no hay `docker`). Levanta un `mariadb:12.3.3` desechable con el secreto montado como en producción (`/run/secrets/office_mariadb_root_password`), `MARIADB_DATABASE=axioma_office` y un `server_id` propio; crea dos tablas con filas y un hash bcrypt; ejecuta el guion con `--container <ese>` y `--compose-env <temporal>`; comprueba `restore_test == "ok"` y el `sha256`; limpieza con `trap`. Verificar una vez en hall9000: `sudo ops/virtualoffice/tests/office-db-backup-disposable.sh` → salida 0.
+- [ ] **Step 6: Commit** — `git add ops/virtualoffice/office-db-backup.py ops/virtualoffice/tests/office-db-backup-disposable.sh backend/tests/test_office_db_backup.py && git commit -m "feat(office): respaldo de la base con restauración probada (OP 531)"`
+
+### Task 2: Instalador del par — modo `--stage-only`
+
+**Files:**
+- Modify: `ops/virtualoffice/install-office-pair-release.py:81-203`
+- Test: `backend/tests/test_office_pair_install.py`
+
+**Interfaces:**
+- Produce: `--stage-only` deja el release verificado en `ROOT/releases/<plat>-<jax>` sin leer ni tocar `SELECTION` ni `current`, sin exigir unidades inactivas y sin tomar `.runtime.lock`; imprime `Office pair staged <ruta>` o `Office pair already staged <ruta>`. Si el destino existe y no verifica: `RuntimeError('staged pair differs from reviewed release')`; nunca se sobrescribe.
+- Consumes (Tarea 4): el activador lo llama **antes** de parar unidades.
+
+- [ ] **Step 1: Write the failing tests** en `backend/tests/test_office_pair_install.py`. Extraer el cuerpo de la prueba de `:89-148` a un helper `install(tmp_path, monkeypatch, platform_sha, *extra) -> dict` que devuelve `{"root": Path}` (misma técnica: `importlib`, constantes redirigidas a `tmp_path`, atestador sustituto `verify(*args, **kwargs): pass`, `os.geteuid -> 0`, `read_selection` sin dueño). Cuando `extra` trae `--stage-only`, el helper cambia `inactive` por una función que lanza `AssertionError('stage-only must not require inactive units')`: el modo no puede pasar por ahí.
+
+```python
+def test_stage_only_adds_a_release_without_touching_selectors(tmp_path, monkeypatch):
+    first = install(tmp_path, monkeypatch, "a" * 40)
+    (first["root"] / ".runtime.lock").unlink()
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    assert (first["root"] / "releases" / f"{'b'*40}-{'b'*40}").is_dir()
+    assert json.loads((first["root"] / "platform-pair-selection.json").read_text())["jax_platform_revision"] == "a" * 40
+    assert (first["root"] / "current").resolve().name == f"{'a'*40}-{'b'*40}"
+
+def test_stage_only_is_idempotent(tmp_path, monkeypatch):
+    first = install(tmp_path, monkeypatch, "a" * 40)
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    assert sorted(p.name for p in (first["root"] / "releases").iterdir()) == [f"{'a'*40}-{'b'*40}", f"{'b'*40}-{'b'*40}"]
+
+def test_stage_only_never_overwrites_a_tampered_staged_release(tmp_path, monkeypatch):
+    first = install(tmp_path, monkeypatch, "a" * 40)
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    staged = first["root"] / "releases" / f"{'b'*40}-{'b'*40}"
+    (staged / "pair-manifest.json").write_text('{"fixture":"tocado"}\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="staged pair differs"):
+        install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    assert json.loads((staged / "pair-manifest.json").read_text()) == {"fixture": "tocado"}
+```
+
+Para el revisor: el atestador sustituto del arnés no mira la carga del release; en producción sí, porque `ROOT/libexec/pair_artifact_readiness.py` verifica el inventario completo contra `build-attestation.json`.
+
+- [ ] **Step 2: Run test to verify it fails** — `cd backend && python -m pytest tests/test_office_pair_install.py -q` → las 3 nuevas FALLAN (`SystemExit: unrecognized arguments: --stage-only`); las previas del archivo PASAN.
+- [ ] **Step 3: Implement.** Extraer de `main()` las líneas 134-150 a `stage_release(source: Path, target: Path, attestor, expected_platform_sha: str, expected_jax_sha: str, expected_manifest_sha256: str) -> str`, que devuelve `'staged'` o `'already staged'`, y lanza `staged pair differs from reviewed release` si el destino existe y no pasa las dos comprobaciones que ya hace el instalador (atestiguación y resumen de `pair-manifest.json`); nunca lo sobreescribe ni lo borra. `main()` gana `--stage-only` y, con él, regresa justo después de `stage_release`, sin pasar por `existing_selection_matches()`, `inactive()` ni el candado. El modo normal conserva íntegro el rechazo `Office pair upgrade requires its own migration procedure` (lo fija la prueba de `:129-132`).
+- [ ] **Step 4: Run test to verify it passes** → todas PASAN.
+- [ ] **Step 5: Commit** — `git commit -am "feat(office): el instalador del par admite preparar un release sin activarlo (OP 531)"`
+
+### Task 3: Instalador base — fase `upgrade` y archivos nuevos
+
+**Files:**
+- Modify: `ops/virtualoffice/install-office-base-runtime.sh:15,20,28-41,101-123`
+- Modify: `ops/virtualoffice/office-base-artifact-readiness.sh:6,45,73-91`
+- Modify: `backend/tests/test_office_pair_install.py:39` (fija la condición vieja del readiness)
+- Test: `backend/tests/test_office_base_runtime_upgrade.py`
+
+**Interfaces:**
+- Produce: `install-office-base-runtime.sh --source REPO --revision SHA --phase upgrade` instala, con `axioma-office-backend.service` y `axioma-office-migrate.service` inactivas (si no: `stop the Office API and migrator before replacing the runtime`, salida 1), **todos** los archivos no propios de la base que instalan las otras fases, más dos nuevos: `ops/virtualoffice/activate-office-pair-release.sh` → `/usr/local/libexec/axioma-office-pair-activate` (0750) y `ops/virtualoffice/office-db-backup.py` → `/usr/local/libexec/axioma-office-db-backup` (0750); después `systemctl daemon-reload` y readiness `--phase upgrade`. La fase `database` (primera instalación) instala también los dos nuevos. El readiness acepta `upgrade`, comprueba en ella lo mismo que en `services`, y un `check_file` por cada archivo nuevo.
+- Consumes (Tarea 4): el activador lo llama con `--source "$SOURCE" --revision "$REVISION" --phase upgrade`.
+
+- [ ] **Step 1: Write the failing tests** en `backend/tests/test_office_base_runtime_upgrade.py`, leyendo los dos guiones como texto:
+
+```python
+INSTALLER = REPO / "ops/virtualoffice/install-office-base-runtime.sh"
+READINESS = REPO / "ops/virtualoffice/office-base-artifact-readiness.sh"
+NEW = {"activate-office-pair-release.sh": "/usr/local/libexec/axioma-office-pair-activate",
+       "office-db-backup.py": "/usr/local/libexec/axioma-office-db-backup"}
+
+def test_every_file_readiness_checks_is_archived_by_the_installer():
+    readiness, installer = READINESS.read_text(encoding="utf-8"), INSTALLER.read_text(encoding="utf-8")
+    for tracked in re.findall(r"^check_file (\S+) ", readiness, re.M):
+        assert tracked.endswith("office-base-artifact-readiness.sh") or f"  {tracked} \\\n" in installer
+
+def test_upgrade_and_database_phases_install_the_new_files_with_the_right_mode():
+    installer = INSTALLER.read_text(encoding="utf-8")
+    assert "(database|migration|services|upgrade)" in installer
+    for name, installed in NEW.items():
+        pattern = rf'install -o root -g root -m 0750 "\$base/{name}" {installed}$'
+        assert len(re.findall(pattern, installer, re.M)) == 2  # una en la fase database y otra en upgrade
+
+def test_readiness_treats_upgrade_like_services():
+    readiness = READINESS.read_text(encoding="utf-8")
+    assert "(database|migration|services|upgrade)" in readiness
+    assert "$phase == migration || $phase == services || $phase == upgrade" in readiness
+    assert "$phase == services || $phase == upgrade" in readiness
+    for name, installed in NEW.items():
+        assert f"check_file ops/virtualoffice/{name} {installed} root:root:750" in readiness
+```
+
+- [ ] **Step 2: Run test to verify it fails** — `cd backend && python -m pytest tests/test_office_base_runtime_upgrade.py tests/test_office_pair_install.py -q` → las 3 nuevas FALLAN; las previas PASAN.
+- [ ] **Step 3: Implement.** En el instalador: ampliar el regex de `--phase` y el texto de `usage`; añadir los dos archivos a la lista de `git archive`; añadir la rama `elif [[ $phase == upgrade ]]`, que exige ambas unidades inactivas, ejecuta `/usr/local/libexec/axioma-office-provision-os-users` e instala la lista completa (atestador, lanzador, instalador del par, aprovisionador y sus dos manifiestos, transporte admin, provisionador de identidades, las unidades de migración y de API, los dos archivos nuevos); en la fase `database`, instalar también los dos nuevos. En el readiness: ampliar el regex, añadir los dos `check_file` junto a los existentes (se comprueban en todas las fases, porque `database` también los instala) y extender las dos condiciones como fija la prueba. En `backend/tests/test_office_pair_install.py:39`, la cadena literal pasa a ser `"if [[ $phase == migration || $phase == services || $phase == upgrade ]]; then"`.
+- [ ] **Step 4: Run test to verify it passes** — `cd backend && python -m pytest tests/test_office_base_runtime_upgrade.py tests/test_office_pair_install.py -q` → todas PASAN.
+- [ ] **Step 5: Commit** — `git commit -am "feat(office): fase upgrade del instalador base (OP 531)"`
+
+### Task 4: Activador del par y sus pruebas de punta a punta
+
+**Files:**
+- Create: `ops/virtualoffice/activate-office-pair-release.sh`
+- Test: `backend/tests/test_office_pair_activation_e2e.py`
+- Reference (no modificar): `ops/migration/activate-platform-pair-release.sh:40-222` y `backend/tests/test_platform_pair_activation_e2e.py`
+
+**Interfaces:**
+- Produce: guion root. `axioma-office-pair-activate --release DIR --source DIR --revision SHA40 --expected-jax-sha SHA40 --expected-manifest-sha256 SHA64 --previous-manifest-sha256 SHA64 --measured-grantee-host HOST [--worker-wheelhouse DIR] [--skip-workers] [--rollback] [--root DIR]`. `--root` solo con `JAX_OFFICE_PAIR_TEST_MODE=1`, euid 0 y `--root` bajo `/tmp/`. En modo prueba acepta `JAX_OFFICE_PAIR_SYSTEMCTL_BIN`, `JAX_OFFICE_PAIR_HEALTH_BIN`, `JAX_OFFICE_PAIR_PROVISIONER_BIN`, `JAX_OFFICE_PAIR_BACKUP_BIN`, `JAX_OFFICE_PAIR_BASE_INSTALL_BIN`, `JAX_OFFICE_PAIR_PAIR_INSTALL_BIN`, `JAX_OFFICE_PAIR_WORKER_INSTALL_BIN`, `JAX_OFFICE_PAIR_TEST_LOCK_SECONDS`, `JAX_OFFICE_PAIR_TEST_KILL_AT`.
+- Mensajes exactos (stderr): `RECOVERY_REQUIRED: Office migration may have modified the database; rerun the same command to resume or pass --rollback`; `RESTORE_REQUIRED: the previous release cannot run on the migrated schema or privileges; restore the pre-upgrade dump (runbook section 5)`; `release lineage does not descend from current pair`; `service did not stop cleanly: <unidad>`; `migration service did not complete cleanly`; `web service did not become healthy`; `Office session endpoint is not served by the selected release`. Éxito (stdout): `Office pair activated <DIR>` o `Office pair rolled back to <DIR>`.
+- Consumes: Tareas 1, 2 y 3.
+
+- [ ] **Step 1: Write the failing tests** en `backend/tests/test_office_pair_activation_e2e.py`, con el arnés del e2e clásico: `skipif(not _sudo_available())`; raíz desechable bajo `/tmp` con dueño root (limpieza en el finalizador) que contiene el release A activo (selección y `current`) y el release B destino con `release-lineage.json` correcta; un atestador sustituto en `<root>/libexec/pair_artifact_readiness.py` que sale 0 (el real rechaza `/tmp`); falsos `systemctl`, `health` (recibe la URL como último argumento, como `curl`), `axioma-office-db-runtime/provision-db-runtime.sh`, `axioma-office-db-backup`, `axioma-office-base-install`, `axioma-office-pair-install` y los dos instaladores de trabajadores, que registran cada llamada (lista de argumentos) en `$JAX_OFFICE_PAIR_TEST_CALLS` y obedecen `JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS`, `JAX_OFFICE_PAIR_TEST_PROVISION_FAILS`, `JAX_OFFICE_PAIR_TEST_BACKUP_FAILS` y `JAX_OFFICE_PAIR_TEST_SWITCH_PID`. Fixture `box` (finalizador con `sudo -n rm -rf` del raíz) con `root`, `activate(*, extra=(), release="b", lineage="ok", **env) -> subprocess.CompletedProcess` (corre `sudo -n env JAX_OFFICE_PAIR_TEST_MODE=1 JAX_OFFICE_PAIR_TEST_CALLS=<registro> … <falsos por sus variables> <guion> --root <root> --release <B> --source <tmp> --revision <b*40> --expected-jax-sha <b*40> --expected-manifest-sha256 <d_B> --previous-manifest-sha256 <d_A> --measured-grantee-host 127.0.0.1 --skip-workers`; `lineage="wrong"` escribe predecesores que no son el par instalado; `release="c"` apunta a un tercer release preparado en el raíz), `calls() -> list[list[str]]`, `reset_calls()`, `journal() -> dict`, `journal_exists() -> bool`, `selection() -> dict`, `started(unit) -> bool` y `stopped_anything() -> bool`.
+
+```python
+def test_activation_orders_stop_journal_migrate_provision_start_health(box):
+    result = box.activate()
+    assert result.returncode == 0 and "Office pair activated" in result.stdout
+    names = [f"{c[1]} {c[2]}" for c in box.calls() if c[0].endswith("systemctl") and c[1] in ("stop", "start")]
+    assert names.index("stop axioma-office-delivery.timer") < names.index("stop axioma-office-backend.service") < names.index("stop axioma-office-migrate.service")
+    assert names.index("start axioma-office-migrate.service") < names.index("start axioma-office-backend.service")
+    assert sum("provision-db-runtime.sh" in " ".join(c) for c in box.calls()) == 1
+    assert any(c[0].endswith("health") and c[-1].endswith("/api/apariencia") for c in box.calls())
+    assert any(c[0].endswith("health") and c[-1].endswith("/api/virtual-office/session") for c in box.calls())
+    assert not box.journal_exists()
+
+def test_kill_after_publish_then_rollback_restores_the_previous_release(box):
+    killed = box.activate(JAX_OFFICE_PAIR_TEST_KILL_AT="after_publish")
+    assert killed.returncode != 0
+    assert box.journal()["state"] == "PRE_DDL"
+    result = box.activate(extra=["--rollback"])
+    assert result.returncode == 0 and "Office pair rolled back" in result.stdout
+    assert box.selection()["jax_platform_revision"] == "a" * 40 and not box.journal_exists()
+
+def test_failed_migration_keeps_the_journal_and_leaves_everything_stopped(box):
+    result = box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1")
+    assert result.returncode == 1
+    assert "migration service did not complete cleanly" in result.stderr and "RECOVERY_REQUIRED" in result.stderr
+    assert box.journal()["state"] == "DDL_STARTED"
+    assert not box.started("axioma-office-backend.service")
+    assert not any("provision-db-runtime.sh" in " ".join(c) for c in box.calls())
+
+def test_rerun_after_a_failed_migration_resumes_without_repeating_publish(box):
+    box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1")
+    box.reset_calls()
+    assert box.activate().returncode == 0 and not box.journal_exists()
+    assert not any("office-db-backup" in " ".join(c) or "axioma-office-pair-install" in " ".join(c) for c in box.calls())
+
+def test_resume_with_a_different_release_is_refused(box):
+    box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1")
+    box.reset_calls()
+    result = box.activate(release="c")
+    assert result.returncode == 1 and "RECOVERY_REQUIRED" in result.stderr and box.calls() == []
+
+def test_rollback_when_the_previous_migrator_rejects_the_schema_reports_restore_required(box):
+    box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1")
+    result = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1")
+    assert result.returncode == 1 and "RESTORE_REQUIRED" in result.stderr and "pre-upgrade" in result.stderr
+    assert not box.started("axioma-office-backend.service")
+    assert not box.journal_exists() and list(box.root.glob("activation-journal.rolled-back-*.json"))
+
+def test_rollback_when_the_previous_provisioner_rejects_the_privileges_reports_restore_required(box):
+    box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1")
+    result = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_PROVISION_FAILS="1")
+    assert result.returncode == 1 and "RESTORE_REQUIRED" in result.stderr
+    assert not box.started("axioma-office-backend.service")
+
+def test_lineage_mismatch_is_refused_before_stopping_anything(box):
+    result = box.activate(lineage="wrong")
+    assert result.returncode == 1 and "release lineage does not descend from current pair" in result.stderr
+    assert not box.stopped_anything()
+
+def test_backup_failure_refuses_before_stopping_anything(box):
+    result = box.activate(JAX_OFFICE_PAIR_TEST_BACKUP_FAILS="1")
+    assert result.returncode == 1 and not box.stopped_anything() and not box.journal_exists()
+
+def test_health_rejects_a_process_that_is_not_the_selected_service(box):
+    result = box.activate(JAX_OFFICE_PAIR_TEST_SWITCH_PID="1")
+    assert result.returncode == 1 and "web service" in result.stderr
+
+def test_activation_scrubs_the_environment(box):
+    result = box.activate(PATH="/attacker", BASH_ENV="/attacker/env", LD_PRELOAD="/attacker.so", PYTHONPATH="/attacker")
+    assert result.returncode == 0
+```
+
+- [ ] **Step 2: Run test to verify it fails** — `cd backend && python -m pytest tests/test_office_pair_activation_e2e.py -q` → FALLAN (el guion no existe).
+- [ ] **Step 3: Implement `transaction()`** — copia del clásico (`:40-129`) con tres diferencias: acción nueva `restore-previous` (escribe la selección anterior desde `previous_selection_b64` y el enlace `current`, sin tocar el diario); acción nueva `set-aside <etiqueta>` (mueve el diario a `ROOT/activation-journal.rolled-back-<etiqueta>.json`); puntos de muerte `JAX_OFFICE_PAIR_TEST_KILL_AT` en `after_selection`, `after_current` y `after_publish`.
+- [ ] **Step 4: Implement la secuencia de activación**, en este orden:
+  1. Argumentos, raíz, formatos (`SHA40`, `SHA64`, `MEASURED_HOST` no vacío); `PATH=/usr/sbin:/usr/bin:/sbin:/bin`; ganchos de modo prueba; `PROVISIONER`, `BASE_INSTALL`, `BACKUP`, `PAIR_INSTALL`, los instaladores de trabajadores y `deployment.env` existen, no son enlaces y son `root:root` (`600` el env; `750` o `755` los guiones).
+  2. Candado de activación `ROOT/.activation.lock` (`flock -w`), creado `root:root 0644` si falta.
+  3. `transaction inspect`: diario `DDL_STARTED` con otro destino → `RECOVERY_REQUIRED`, salida 1; con este destino → `resume=1`.
+  4. Verificar el release: bajo `SOURCE_ROOT/releases`, no enlace, resumen del manifiesto igual a `--expected-manifest-sha256`, atestiguado por `ROOT/libexec/pair_artifact_readiness.py`.
+  5. Si **no** `resume`, antes de parar nada: selección actual válida y resumen de su manifiesto igual a `--previous-manifest-sha256`; si ya es el destino, salir 0; linaje (`release-lineage.json` igual a los dos SHA del par instalado, o `release lineage does not descend from current pair`); `PAIR_INSTALL --stage-only …`; `install -d -o root -g root -m 0700 /srv/jax-data/respaldo-oficina/pre-upgrade/<UTC>-<sha8>` y `BACKUP --output-dir` ahí.
+  6. Parar, en este orden y exigiendo `inactive`/`dead`/`MainPID=0`/`Result=success` en cada una: `axioma-office-delivery.timer` (recordando si estaba activo) y su `.service` si corría, `axioma-office-backend.service`, `axioma-office-migrate.service`.
+  7. Candado exclusivo de `ROOT/.runtime.lock` (`flock -x -w`). Si el diario estaba en `PRE_DDL`: `transaction recover` y comprobar que el predecesor vuelve a tener `--previous-manifest-sha256`.
+  8. Si no `resume`: repetir el linaje bajo candado; `prepare`; `publish`; `ddl`. Soltar el candado de runtime.
+  9. Guardar la instantánea de auxiliares (`tar` + `.sha256` en `ROOT/helper-snapshots/<manifest>.tar`) de `/usr/local/libexec/axioma-office-*`, `/usr/local/libexec/axioma-office-db-runtime/`, `ROOT/libexec/` y `/etc/systemd/system/axioma-office-{backend,migrate}.service`; después `BASE_INSTALL --source "$SOURCE" --revision "$REVISION" --phase upgrade`.
+  10. `systemctl start axioma-office-migrate.service` y comprobar `active`/`exited`/`0`/`success`; si no, escribir `migration service did not complete cleanly` y la línea de `RECOVERY_REQUIRED`, salir 1 (nada más se toca).
+  11. `PROVISIONER` con la invocación fija de la Oficina.
+  12. Salvo `--skip-workers`: `"$SOURCE/ops/virtualoffice/install-invitation-worker-release.sh" --release /opt/axioma-office-dedicated-delivery --revision "$REVISION" --wheelhouse "$WHEELHOUSE" --lock "$SOURCE/ops/virtualoffice/worker-requirements.lock"` y `"$SOURCE/ops/virtualoffice/install-office-delivery-runtime.sh" --source "$SOURCE" --revision "$REVISION"`.
+  13. `systemctl start axioma-office-backend.service`; bucle de salud del clásico (`:190-208`: 10 s, unidad y `MainPID` re-comprobados antes y después de cada sonda) contra `http://$BIND:$PORT/api/apariencia`; exigir código `401` de `/api/virtual-office/session`; comprobación de arranque del clásico (`:209-221`) con `JAX_REPO_PATH=<release>/jax`.
+  14. Si el temporizador de correo estaba activo: `"$SOURCE/ops/virtualoffice/enable-office-delivery-timer.sh" --source "$SOURCE" --revision "$REVISION"`; si falla, escribir `WARNING: delivery timer left disabled; rerun enable-office-delivery-timer.sh after fixing its preflight` y seguir.
+  15. `transaction complete`; imprimir `Office pair activated <DIR>` y la ruta del recibo del respaldo.
+- [ ] **Step 5: Implement `--rollback`**: pasos 1 a 4; sin diario, salir 0 con `nothing to roll back`; exigir que `target_release` del diario sea `--release`; parar como en el paso 6; candado de runtime. Diario en `PRE_DDL`: `recover`, arrancar el backend con su comprobación de salud, salir 0. Diario en `DDL_STARTED`, en este orden: `restore-previous` (la selección vuelve al release anterior mientras el diario aún nombra al nuevo: en ese intervalo el lanzador rechaza arrancar cualquiera de los dos); `set-aside <UTC>`; `stop` y luego `start` de la unidad de migración (el migrador **anterior** vuelve a sellar); si falla: `RESTORE_REQUIRED`, listar en stderr las tres rutas `pre-upgrade/*/receipt.json` más recientes, salir 1 con todo parado. Si pasa: restaurar la instantánea de auxiliares (comprobando su resumen) y `systemctl daemon-reload`; `PROVISIONER`; si falla: `RESTORE_REQUIRED` y salir 1 igual. Después: reponer el release anterior del trabajador desde `/opt/axioma-office-dedicated-delivery.previous.<ts>` más reciente si existe; arrancar el backend y comprobar salud; `enable-office-delivery-timer.sh` si el temporizador estaba activo; imprimir `Office pair rolled back to <DIR>`.
+- [ ] **Step 6: Run test to verify it passes** — el comando del paso 2 → 11 PASAN en hall9000 (saltadas donde no haya `sudo -n`), sin relajar ninguna comprobación: los ganchos solo existen bajo `JAX_OFFICE_PAIR_TEST_MODE=1` con raíz bajo `/tmp/`.
+- [ ] **Step 7: Commit** — `git add ops/virtualoffice/activate-office-pair-release.sh backend/tests/test_office_pair_activation_e2e.py && git commit -m "feat(office): activador del par con diario, reanudación y vuelta atrás (OP 531)"`
+
+### Task 5: Ensayo ida y vuelta en clon y sección del runbook
+
+**Files:**
+- Create: `ops/virtualoffice/tests/office-upgrade-drill.sh`
+- Modify: `docs/runbooks/office-dedicated-stack.md` (nueva `## 5. Actualizar a otro release`, al final)
+- Test: `backend/tests/test_office_pair_install.py` (una prueba nueva)
+
+**Interfaces:**
+- Produce: `office-upgrade-drill.sh --previous-release DIR --target-release DIR --dump FILE [--migrate-env /etc/axioma-office/migrate.env]` (root; salida 77 sin `docker`): levanta un `mariadb:12.3.3` desechable con puerto propio en `127.0.0.1`, `server_id` y `hostname` propios, importa el volcado, crea el principal de migración con los privilegios exactos que otorga el aprovisionador (`ops/migration/provision-db-runtime.sh:372-384`: `GRANT USAGE ON *.*` y `SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, ALTER, INDEX, TRIGGER, REFERENCES, CREATE VIEW` sobre la base, nada más) y corre el migrador de cada release como `officemigrate`, con un entorno derivado de `--migrate-env` donde solo cambian `JAX_DB_HOST`, `JAX_DB_PORT`, `JAX_DB_USER`, `JAX_DB_PASSWORD`, `OFFICE_DB_SERVER_ID` y `OFFICE_DB_HOSTNAME`. Secuencia: migrador anterior → migrador destino → migrador anterior otra vez. Imprime una línea JSON `{"forward":"ok|failed","rollback":"ok|restore_required","previous":"<sha>","target":"<sha>","dump_sha256":"<hex>"}`; salida 0 si `forward == "ok"`, 3 si no. Nunca escribe nada fuera del contenedor desechable y de su directorio temporal.
+
+- [ ] **Step 1: Write the failing test** en `backend/tests/test_office_pair_install.py`:
+
+```python
+def test_upgrade_runbook_orders_backup_and_drill_before_activation_and_names_rollback():
+    runbook = (SCRIPT.parents[2] / "docs/runbooks/office-dedicated-stack.md").read_text(encoding="utf-8")
+    section = runbook[runbook.index("## 5. Actualizar a otro release"):]
+    assert runbook.index("## 5. Actualizar a otro release") > runbook.index("## 4. Correo y publicación")
+    assert section.index("axioma-office-db-backup --output-dir") < section.index("axioma-office-pair-activate --release")
+    assert section.index("office-upgrade-drill.sh --previous-release") < section.index("axioma-office-pair-activate --release")
+    assert "--rollback" in section and "RESTORE_REQUIRED" in section
+    assert "/api/apariencia" in section and "/api/virtual-office/session" in section
+    assert "activate-platform-pair-release.sh" not in runbook and "bootstrap-pair-predecessor.py" not in runbook
+```
+
+- [ ] **Step 2: Run test to verify it fails** — `cd backend && python -m pytest tests/test_office_pair_install.py -q` → FALLA (no existe la sección).
+- [ ] **Step 3: Implement `office-upgrade-drill.sh`** como fija la interfaz. El migrador se lanza con `runuser -u officemigrate -- <release>/jax-platform/backend/.venv/bin/python -I -B -c "<runpy de office_db_migrate>" <release>/jax-platform/backend`, con `JAX_REPO_PATH=<release>/jax` y `PATH=/usr/bin:/bin`.
+- [ ] **Step 4: Escribir la sección 5 del runbook**, en este orden: (1) requisitos — SHA con CI verde y veredicto, `SOURCE` como en la §1, `MEASURED_HOST`; (2) construir el par con `platform_predecessor` y `jax_predecessor` iguales al par instalado y adoptarlo (remite a `despliegue.md` §1 y a la §3 de este runbook); (3) instalar desde `SOURCE` los tres guiones nuevos (`axioma-office-base-install`, `axioma-office-pair-activate`, `axioma-office-db-backup`); (4) respaldo y ensayo con los dos comandos que fija la prueba, y registrar el veredicto; (5) activar con todas las banderas y `--worker-wheelhouse /opt/axioma-office-dedicated-wheelhouse`; (6) verificar por conducta: las dos rutas, `is-active` de las tres unidades, `readlink current`, y registrar en OP 531 y `TRASPASO.md`; (7) volver atrás: `--rollback`; qué significa `RESTORE_REQUIRED` y el procedimiento de restauración (parar unidades, con el transporte admin `DROP DATABASE axioma_office; CREATE DATABASE axioma_office`, importar el volcado, repetir `--rollback`), marcado como «solo con el GO de Fernando en ese momento»; (8) el frontend después (`activate-public-release.sh`); (9) nota: `axioma-office-invitation-worker.timer` apunta a `jax_memory`, no forma parte de este procedimiento y su retiro es decisión pendiente.
+- [ ] **Step 5: Run test to verify it passes** → todas PASAN.
+- [ ] **Step 6: Commit** — `git add ops/virtualoffice/tests/office-upgrade-drill.sh docs/runbooks/office-dedicated-stack.md backend/tests/test_office_pair_install.py && git commit -m "docs(office): procedimiento de actualización del par y ensayo en clon (OP 531)"`
+
+### Task 6: Ensayo real, pisos de CI y cierre
+
+**Files:**
+- Modify: `.github/workflows/policy.yml:3876` (`PISO_PASSED`), `:5014` (`JAX_CI_MIN_PASSED`)
+- Modify: `TRASPASO.md`
+
+- [ ] **Step 1: Ensayo real en hall9000** con la ventana de Fernando abierta (`~/claude-skills/bin/ventana estado` → abierta), sin tocar producción: `sudo python3 -I ops/virtualoffice/office-db-backup.py --output-dir "$(sudo install -d -o root -g root -m 0700 /srv/jax-data/respaldo-oficina/manual-$(date -u +%Y%m%dT%H%M%SZ) && echo esa-ruta)"` y luego `sudo ops/virtualoffice/tests/office-db-backup-disposable.sh` y `sudo ops/virtualoffice/tests/office-upgrade-drill.sh --previous-release /opt/axioma-office-pair/current --target-release /opt/axioma-office-pair/current --dump <volcado>`. Con el mismo release como anterior y destino, `forward` y `rollback` deben salir `ok`; anotar el volcado, su `sha256` y el veredicto.
+- [ ] **Step 2: Subir los pisos de CI.** Abrir el PR de la rama; la corrida sin base y la de con base imprimen el `passed` medido (y `PISO ROTO` mientras el piso no se suba). Fijar `JAX_CI_MIN_PASSED` y `PISO_PASSED` a las cifras medidas sobre ese mismo SHA; `MAX_SKIPS` se queda en 1. Archivo reservado: lo integra Fernando o una sesión con su ventana.
+- [ ] **Step 3: Ejecutar el recorrido completo** `cd backend && python -m pytest -q tests/test_office_db_backup.py tests/test_office_pair_install.py tests/test_office_base_runtime_upgrade.py tests/test_office_pair_activation_e2e.py tests/test_platform_pair_activation_contract.py` → todo PASA; `bash -n` de los cuatro guiones nuevos o modificados.
+- [ ] **Step 4: Cerrar el traspaso** — entrada nueva al inicio de `# Traspaso · Virtual Office` con qué quedó hecho, el veredicto del ensayo y qué falta (producción no se tocó).
+- [ ] **Step 5: Commit** — `git commit -am "ci(office): subir los pisos por las pruebas de actualización del par (OP 531)"`
