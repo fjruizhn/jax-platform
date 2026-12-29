@@ -353,17 +353,61 @@ exigiría restaurar el volcado (parada y pérdida de lo escrito desde el
 respaldo): no se activa y se decide con Fernando en ese momento, con su GO.
 
 **5 · Activar.** Todas las banderas obligatorias y el wheelhouse, con los
-valores medidos arriba. El wheelhouse es el construido desde el
-`worker-requirements.lock` de `SHA` como indica
-[invitation-delivery-worker.md](invitation-delivery-worker.md); si el lock
-cambió, preparar otro antes de activar, porque el instalador de los
-trabajadores instala `--no-index --require-hashes` desde él.
+valores medidos arriba. El instalador de los trabajadores no lee ningún lock
+dentro del wheelhouse: instala con `--no-index --require-hashes` desde ese
+directorio contra el lock de `SHA` (`install-invitation-worker-release.sh`).
+Lo que hace falta es que cada pin del lock tenga en `$WHEELHOUSE` un archivo
+con uno de sus hashes; las ruedas sobrantes no estorban, porque con
+`--require-hashes` no se instala nada que el lock no pida. Si el lock de `SHA`
+cambió, hace falta otro wheelhouse antes de activar, y el repositorio no trae
+receta para construir el wheelhouse dedicado:
+[invitation-delivery-worker.md](invitation-delivery-worker.md) solo pide un
+lock y un wheelhouse propios de ese mismo SHA, y su única receta es la
+instalación histórica de JAX, que apunta a otro directorio y a otro
+temporizador. En ese caso, parar y decidir con Fernando cómo se construye.
 
 ```bash
 WHEELHOUSE=/opt/axioma-office-dedicated-wheelhouse
 sudo test -d "$WHEELHOUSE"
 sudo test ! -L "$WHEELHOUSE"
-sudo cmp "$SOURCE/ops/virtualoffice/worker-requirements.lock" "$WHEELHOUSE/worker-requirements.lock"
+sudo python3 -I - "$SOURCE/ops/virtualoffice/worker-requirements.lock" "$WHEELHOUSE" <<'PY'
+import hashlib, re, sys
+from pathlib import Path
+
+lock, wheelhouse = Path(sys.argv[1]), Path(sys.argv[2])
+pins, name, hashes = [], None, set()
+
+
+def keep():
+    if name is not None:
+        pins.append((name, hashes))
+
+
+for line in lock.read_text(encoding='utf-8').splitlines():
+    line = line.rstrip('\\').strip()
+    if not line or line.startswith('#'):
+        continue
+    hashed = re.fullmatch(r'--hash=sha256:([0-9a-f]{64})', line)
+    if hashed:
+        hashes.add(hashed[1])
+    elif line.startswith('-'):
+        continue
+    else:
+        keep()
+        name, hashes = line.split()[0], set()
+keep()
+if not pins:
+    raise SystemExit('the lock pins no package')
+available = set()
+for path in sorted(wheelhouse.rglob('*')):
+    if path.is_file() and not path.is_symlink():
+        available.add(hashlib.sha256(path.read_bytes()).hexdigest())
+missing = [name for name, hashes in pins if not hashes & available]
+for name in missing:
+    print(f'missing: {name}')
+print(f'{len(pins) - len(missing)} of {len(pins)} pins have a wheel in {wheelhouse}')
+raise SystemExit(1 if missing else 0)
+PY
 ```
 
 En stdout, dos líneas: `Office pair activated /opt/axioma-office-pair/releases/$SHA-$JAX_SHA`
@@ -415,8 +459,15 @@ sudo /usr/local/libexec/axioma-office-pair-activate --release "/opt/jax-platform
 ```
 
 Después, comprobar como en el punto 6 con el `current` anotado en el punto 2.
-La atestación `--phase` del release anterior no aplica: los guiones del punto 3
-quedan nuevos, porque la instantánea se toma después de instalarlos.
+La atestación `--phase` del release anterior no aplica: los cuatro guiones del
+punto 3 (`axioma-office-base-install`, `axioma-office-pair-install`,
+`axioma-office-pair-activate` y `axioma-office-db-backup`) quedan nuevos, porque
+la instantánea se toma después de instalarlos. Ninguno lo usa el release en
+marcha (sus unidades solo llaman al lanzador), la siguiente activación los
+instala otra vez en su punto 3, y la atestación nunca mira
+`axioma-office-base-install`. Si se llegó aquí por el punto 10, el lanzador y el
+provisionador también quedan nuevos: esa fase los instaló antes de la
+activación y la instantánea los contiene.
 
 Una vuelta atrás interrumpida dentro de una de sus ventanas deja el diario con
 el nombre `activation-journal.rollbacking.json`; una nueva corrida hacia
@@ -428,7 +479,9 @@ está en `DDL_STARTED`: la causa, la línea
 `RECOVERY_REQUIRED: Office migration may have modified the database; rerun the same command to resume or pass --rollback`
 y, con los servicios ya detenidos,
 `the Office services are stopped; rerun this command or pass --rollback`.
-Mientras el diario exista nada arranca: el lanzador rechaza los dos releases.
+Con el diario en `PRE_DDL` nada arranca; en `DDL_STARTED` solo arranca el
+release que el diario nombra como destino, y ese es el nuevo: un reinicio o un
+arranque a mano correría su migrador y su API, que es la reanudación.
 Se reanuda con el mismo comando, que sigue desde los auxiliares sin publicar
 otra vez, o se rueda atrás con `--rollback`. En ninguno de los dos casos se
 toca el diario a mano.
@@ -451,10 +504,11 @@ sudo systemctl start axioma-office-backend.service
 ```
 
 La lectura y el enlace deben nombrar el release anterior, y arrancar la API
-corre antes su migrador. Comprobar las dos rutas y el `is-active` como en el
-punto 6. Si `activation-timer.was-active` existe, reponer el temporizador con
-el guion y la revisión que usa el activador para eso; esa marca se deja como
-está (punto 13):
+corre antes su migrador. Después, como en el punto 6, las dos rutas y el
+`is-active` de las tres unidades (`axioma-office-database`, `axioma-office-migrate`
+y `axioma-office-backend`); el temporizador va al final, porque ahora mismo está
+detenido: si `activation-timer.was-active` existe, se repone con el guion y la
+revisión que usa el activador para eso, y esa marca se deja como está (punto 13):
 
 ```bash
 PREVIOUS_REVISION=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["jax_platform_revision"])' /etc/axioma-office/platform-pair-selection.json)
@@ -477,8 +531,12 @@ repara: parar y escalar a la sesión con la ventana de Fernando.
 
 Se importa el recibo **más antiguo** de esa revisión (el volcado anterior a la
 primera vez que esa revisión tocó la base), con el transporte admin, que no
-recibe contraseña en la línea de comandos. La base se recrea con el juego de
-caracteres y el cotejamiento medidos en ese momento; Compose declara
+recibe contraseña en la línea de comandos. El volcado guarda los hashes de
+contraseña sustituidos por `<HASH-REDACTADO-EN-EL-BACKUP>` y el `DROP` se
+llevaría los únicos hashes vivos: por eso, antes, se guardan dentro del
+servidor, en una base temporal, y después de la importación se devuelven a las
+cuentas. Nunca salen al terminal: solo dos conteos. La base se recrea con el
+juego de caracteres y el cotejamiento medidos en ese momento; Compose declara
 `utf8mb4` y `utf8mb4_uca1400_ai_ci`. El volcado de una sola base no trae
 `CREATE DATABASE` ni `USE`: por eso van delante.
 
@@ -497,21 +555,54 @@ test "$(sudo sha256sum "$PRE_DUMP")" = "$(sudo python3 -I -c 'import json,sys; p
 SCHEMA=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<"SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'axioma_office';")
 CHARSET=${SCHEMA%%$'\t'*}
 COLLATION=${SCHEMA##*$'\t'}
+sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
+CREATE DATABASE axioma_restore_hashes;
+CREATE TABLE axioma_restore_hashes.jax_users_password_hash AS SELECT user_id, password_hash FROM axioma_office.jax_users;
+SQL
+HASH_COUNTS=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
+SELECT COUNT(*), COALESCE(SUM(password_hash NOT REGEXP '^\\$2[aby]\\$[0-9]{2}\\$[./A-Za-z0-9]{53}$'), 0) FROM axioma_restore_hashes.jax_users_password_hash;
+SQL
+)
+printf 'cuentas, hashes sin forma bcrypt: %s\n' "$(printf '%s' "$HASH_COUNTS" | tr '\t' ' ')"
+read -r HASH_ROWS HASH_ODD <<<"$HASH_COUNTS"
+test "$HASH_ROWS" -gt 0
+test "$HASH_ODD" = 0
+```
+
+El primer número tiene que ser mayor que 0 y el segundo 0; si no, parar: sin
+hashes vivos en buen estado no hay nada que devolver.
+
+```bash
 sudo /usr/local/libexec/axioma-office-mariadb-admin <<SQL
 DROP DATABASE axioma_office;
 CREATE DATABASE axioma_office CHARACTER SET $CHARSET COLLATE $COLLATION;
 SQL
 { printf 'USE axioma_office;\n'; sudo cat "$PRE_DUMP"; } | sudo /usr/local/libexec/axioma-office-mariadb-admin
-sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = "axioma_office" AND table_type = "BASE TABLE"; SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = "axioma_office"; SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = "axioma_office";'
-sudo python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["tables"], x["routines"], x["triggers"])' "$PRE_RECEIPT"
+OBJECT_COUNTS=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = "axioma_office" AND table_type = "BASE TABLE"; SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = "axioma_office"; SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = "axioma_office";'
+)
+printf 'tablas, rutinas, disparadores: %s\n' "$(printf '%s\n' "$OBJECT_COUNTS" | paste -sd' ')"
+test "$(printf '%s\n' "$OBJECT_COUNTS" | paste -sd' ')" = "$(sudo python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["tables"], x["routines"], x["triggers"])' "$PRE_RECEIPT")"
+sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
+UPDATE axioma_office.jax_users u JOIN axioma_restore_hashes.jax_users_password_hash h ON h.user_id=u.user_id SET u.password_hash=h.password_hash WHERE u.password_hash='<HASH-REDACTADO-EN-EL-BACKUP>';
+SQL
+ODD=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
+SELECT COUNT(*) FROM axioma_office.jax_users WHERE password_hash NOT REGEXP '^\\$2[aby]\\$[0-9]{2}\\$[./A-Za-z0-9]{53}$';
+SQL
+)
+printf 'cuentas sin hash bcrypt: %s\n' "$ODD"
+test "$ODD" = 0
+sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'DROP DATABASE axioma_restore_hashes;'
 ```
 
-Los tres conteos deben ser los del recibo, en el mismo orden (tablas,
-rutinas, disparadores). El volcado guarda los hashes de contraseña sustituidos
-por `<HASH-REDACTADO-EN-EL-BACKUP>`: después de importarlo ninguna cuenta valida
-su contraseña. Por último, repetir el mismo comando con `--rollback`, que
-reseala con el migrador anterior, repone privilegios, auxiliares y trabajadores
-y arranca el release anterior.
+Los conteos tienen que ser los del recibo. Si después de devolver los hashes
+queda alguna cuenta sin hash bcrypt (estaba en el volcado y en vivo ya no
+existía), parar y decidirlo con Fernando. La base temporal se borra antes de
+seguir, y nada de lo que corre dentro de `--rollback` ni ninguna compuerta
+enumera esquemas. Repetir el mismo comando con `--rollback`, que reseala con el
+migrador anterior, repone privilegios, auxiliares y trabajadores y arranca el
+release anterior. Por último, entrar con la contraseña existente de la cuenta
+propietaria, la superadministradora, como ordena la §3: es la prueba de que los
+hashes volvieron.
 
 **8 · El frontend, después.** Con la API del release nuevo respondiendo, publicar
 el frontend del mismo `SHA` con `activate-public-release.sh` (instalado como
@@ -545,7 +636,11 @@ No lee ni escribe `/var/lib/axioma-office-mariadb/data`. Los datos solo pueden
 cambiar al arrancar el contenedor si el nuevo Compose trae otra imagen:
 `MARIADB_AUTO_UPGRADE` actualiza entonces el directorio de datos, y MariaDB no
 baja de versión. Por eso, con el contenedor ya detenido, se copia primero el
-directorio de datos: las dos líneas `image:` dicen si hace falta.
+directorio de datos. La copia se toma siempre, también si la imagen no cambia:
+no cuesta parada y es lo único que devuelve el directorio tal como estaba. Va
+sin comprimir, así que primero se mira el espacio libre frente al tamaño del
+directorio; y guarda el directorio tal cual, hashes de contraseña incluidos,
+bajo `root:root 0700`.
 
 ```bash
 SERVER_ID=$(sudo awk -F= '$1=="OFFICE_DB_SERVER_ID" {print $2}' /etc/axioma-office/mariadb/compose.env)
@@ -555,6 +650,8 @@ grep -F 'image:' /etc/axioma-office/mariadb/compose.yml
 sudo systemctl stop axioma-office-delivery.timer axioma-office-delivery.service axioma-office-backend.service axioma-office-migrate.service
 sudo systemctl stop axioma-office-database.service
 sudo install -d -o root -g root -m 0700 /srv/jax-data/respaldo-oficina
+df -h /srv/jax-data /var/lib/axioma-office-mariadb
+sudo du -sh /var/lib/axioma-office-mariadb/data
 sudo tar --acls --xattrs -C / -cpf "/srv/jax-data/respaldo-oficina/datadir-$(date -u +%Y%m%dT%H%M%SZ).tar" var/lib/axioma-office-mariadb/data
 sudo /usr/local/libexec/axioma-office-base-install \
   --source "$SOURCE" --revision "$SHA" --phase database --server-id "$SERVER_ID"
@@ -564,7 +661,12 @@ sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT @@server_id,@@hos
 
 El resultado debe ser `SERVER_ID` y `axioma-office-db`. Seguir desde el punto 4
 con la API todavía detenida: la Oficina no responde hasta que termine la
-activación.
+activación. La copia `datadir-<UTC>.tar` se borra cuando la activación termine
+y el punto 6 pase —o más tarde, si Fernando prefiere guardarla hasta el
+siguiente respaldo verificado—, con `sudo rm` de ese archivo y solo de ese.
+Por este camino, una vuelta atrás posterior también repone el lanzador y el
+provisionador nuevos: la fase `database` los instaló antes de la activación y
+la instantánea los contiene.
 
 **11 · Un respaldo interrumpido con `kill -9`** puede dejar un contenedor
 `axioma-office-restore-test-*` con hasta 1 GiB de `tmpfs`. El siguiente
@@ -572,13 +674,20 @@ respaldo se niega y lo nombra (`restore test container of an earlier run is
 still present`). Se quita con `sudo docker rm -f <nombre>`; nunca uno que no
 empiece por ese prefijo.
 
-**12 · `--skip-workers` es solo para ensayar.** No instala el runtime de
-entrega: entre dos revisiones que lo cambien, el paso del temporizador deja el
-correo apagado con `WARNING: delivery timer left disabled; rerun enable-office-delivery-timer.sh after fixing its preflight`.
-En producción siempre con `--worker-wheelhouse`. Si quedó apagado, se repone
-con los dos guiones del release activo:
+**12 · `--skip-workers` es solo para ensayar.** No instala el release de los
+trabajadores ni el runtime de entrega: entre dos revisiones que los cambien, el
+paso del temporizador deja el correo apagado con `WARNING: delivery timer left disabled; rerun enable-office-delivery-timer.sh after fixing its preflight`.
+En producción siempre con `--worker-wheelhouse`. Repetir la activación no
+repone el temporizador: con el release ya activo responde
+`this release is already active: nothing to do` antes de llegar a ese paso.
+Si quedó apagado, se repone en el orden del paso 12 del activador: primero el
+release de los trabajadores (con `--skip-workers` nunca se instaló, y las dos
+compuertas siguientes se niegan mientras su manifest nombre otra revisión),
+después el runtime de entrega y al final el temporizador. `WHEELHOUSE` es el del
+punto 5:
 
 ```bash
+sudo "$SOURCE/ops/virtualoffice/install-invitation-worker-release.sh" --release /opt/axioma-office-dedicated-delivery --revision "$SHA" --wheelhouse "$WHEELHOUSE" --lock "$SOURCE/ops/virtualoffice/worker-requirements.lock"
 sudo "$SOURCE/ops/virtualoffice/install-office-delivery-runtime.sh" --source "$SOURCE" --revision "$SHA"
 sudo "$SOURCE/ops/virtualoffice/enable-office-delivery-timer.sh" --source "$SOURCE" --revision "$SHA"
 sudo systemctl is-active axioma-office-delivery.timer

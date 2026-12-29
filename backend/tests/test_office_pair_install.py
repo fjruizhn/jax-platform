@@ -127,6 +127,26 @@ def test_upgrade_runbook_names_only_flags_the_activator_accepts_and_only_lines_i
     assert refused in section and refused in installer
 
 
+def test_upgrade_runbook_restore_keeps_the_live_password_hashes_inside_the_server():
+    runbook = (SCRIPT.parents[2] / "docs/runbooks/office-dedicated-stack.md").read_text(encoding="utf-8")
+    backup = (SCRIPT.parents[2] / "ops/virtualoffice/office-db-backup.py").read_text(encoding="utf-8")
+    section = runbook[runbook.index("**`RESTORE_REQUIRED`"):]
+    redacted = re.search(r"^REDACTED = b'([^']+)'$", backup, re.M)[1]
+    hashed = re.search(r'^HASH = re\.compile\(rb"([^"]+)"\)', backup, re.M)[1]
+    # The dump carries the redaction marker where the live hashes were: the live
+    # ones are copied aside before the DROP and given back after the import,
+    # before the scratch copy is dropped and the rollback repeated.
+    kept = "CREATE TABLE axioma_restore_hashes.jax_users_password_hash AS SELECT user_id, password_hash FROM axioma_office.jax_users;"
+    order = [section.index("CREATE DATABASE axioma_restore_hashes;")]
+    for step in (kept, "DROP DATABASE axioma_office;", f"WHERE u.password_hash='{redacted}'",
+                 "DROP DATABASE axioma_restore_hashes;", "--rollback"):
+        order.append(section.index(step, order[-1] + 1))
+    # Both counts demand the backup's own HASH shape; the SQL literal doubles the backslashes.
+    shapes = re.findall(r"NOT REGEXP '([^']+)'", section)
+    assert len(shapes) == 2 and shapes[0] == shapes[1]
+    assert shapes[0].strip("^$").replace("\\\\", "\\").replace("[0-9]", "\\d") == hashed
+
+
 def install(tmp_path, monkeypatch, platform_sha, *extra) -> dict:
     """Run the installer once against the disposable tree that the calls of a test share.
 

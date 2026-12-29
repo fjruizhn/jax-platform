@@ -74,8 +74,9 @@ with (here / "docker-calls.jsonl").open("a", encoding="utf-8") as log:
 
 
 def leave(code, out=b"", err=b""):
+    # What docker says on stderr for a subcommand, when the test asks for it.
     sys.stdout.buffer.write(out)
-    sys.stderr.buffer.write(err)
+    sys.stderr.buffer.write(err + config["stderr"].get(command, "").encode())
     raise SystemExit(code)
 
 
@@ -97,21 +98,24 @@ if command == "exec":
         leave(0)
     leave(64, err=b"unexpected query\n")
 if command == "run":
-    leave(config["run_exit"], b"0" * 64 + b"\n")
+    # With run_leaks_env_file the stand-in does what docker does with a malformed
+    # env line: it names the line, value included.
+    leak = f"the env file says: {entry['env_file_text']}".encode() if config["run_leaks_env_file"] else b""
+    leave(config["exits"].get("run", config["run_exit"]), b"0" * 64 + b"\n", leak)
 if command == "rm":
     state["removed"] = rest[-1]
     state_file.write_text(json.dumps(state), encoding="utf-8")
-    leave(0)
+    leave(config["exits"].get("rm", 0))
 if command == "port":
     # Docker prints what was published for the container port it was asked about.
-    leave(0, f"127.0.0.1:{config['port']}\n".encode() if config["port"] else b"")
+    leave(config["exits"].get("port", 0), f"127.0.0.1:{config['port']}\n".encode() if config["port"] else b"")
 if command == "ps":
     # Docker prints the names its name filter selects; whatever exists is one of them.
     pattern = next(arg.split("=", 1)[1] for arg in rest if arg.startswith("name="))
     names = list(config["existing_containers"])
     if config["leftover_after_rm"] and "removed" in state:
         names.append(state["removed"])
-    leave(0, "".join(f"{name}\n" for name in names if re.search(pattern, name)).encode())
+    leave(config["exits"].get("ps", 0), "".join(f"{name}\n" for name in names if re.search(pattern, name)).encode())
 leave(64, err=b"unexpected docker subcommand\n")
 '''
 
@@ -166,6 +170,10 @@ class FakeDocker:
     ready = True
     existing_containers = ()
     leftover_after_rm = False
+    # What a subcommand prints on stderr, and the exit it takes instead of its own.
+    stderr = {}
+    exits = {}
+    run_leaks_env_file = False
 
     def __init__(self, path: Path):
         self._path = path
@@ -184,6 +192,7 @@ class FakeDocker:
             "port": self.port, "run_exit": self.run_exit, "import_fails": self.import_fails,
             "ready": self.ready, "existing_containers": list(self.existing_containers),
             "leftover_after_rm": self.leftover_after_rm,
+            "stderr": self.stderr, "exits": self.exits, "run_leaks_env_file": self.run_leaks_env_file,
         }), encoding="utf-8")
 
     def install(self):
@@ -522,6 +531,36 @@ def test_refusals_before_the_first_migrator_leave_nothing_behind(rig, capsys, mo
     rig.port.greeting = b"HTTP/1.1 400 Bad Request\r\n\r\n"
     refused("does not answer the MariaDB handshake")
     rig.port.greeting = GREETING
+
+
+def test_a_failed_docker_call_names_its_cause_and_never_a_value(rig, capsys):
+    name = f"axioma-office-drill-test-{os.getpid()}"
+    docker = rig.docker
+    # A docker that names the lines of the env file, as the real one does for a malformed line.
+    docker.stderr = {"run": "docker: Error response from daemon: No such image: mariadb:12.3.3\n"
+                            "See 'docker run --help'.\n"}
+    docker.exits = {"run": 125}
+    docker.run_leaks_env_file = True
+    assert rig.module.run(rig.args()) == 1
+    out, err = capsys.readouterr()
+    start, = [entry for entry in docker.log() if entry["argv"][0] == "run"]
+    password = dict(line.split("=", 1) for line in start["env_file_text"].splitlines())["MARIADB_ROOT_PASSWORD"]
+    assert password not in err and "MARIADB_ROOT_PASSWORD=[hidden]" in err
+    assert out == "" and err == (
+        "drill refused: container start: docker exited 125 (the env file says: MARIADB_ROOT_PASSWORD=[hidden] "
+        "MARIADB_DATABASE=axioma_office docker: Error response from daemon: No such image: mariadb:12.3.3 "
+        "See 'docker run --help'.)\n")
+    for value in UNPRINTABLE:
+        assert value not in out + err, value
+    assert rig.runuser.log() == [] and ["rm", "-f", name] in docker.calls() and list(rig.work.iterdir()) == []
+    # The other subcommands that never see the dump say their cause too.
+    docker.forget()
+    docker.stderr = {"port": f"Error: No such container: {name}\n"}
+    docker.exits = {"port": 1}
+    assert rig.module.run(rig.args()) == 1
+    out, err = capsys.readouterr()
+    assert out == "" and err == f"drill refused: published port: docker exited 1 (Error: No such container: {name})\n"
+    assert ["rm", "-f", name] in docker.calls() and list(rig.work.iterdir()) == []
 
 
 # The redirections of `rig`, for a process of its own: the module under test,

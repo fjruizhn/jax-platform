@@ -75,6 +75,12 @@ ADMIN = f'{LOGIN} --batch --skip-column-names'
 IMPORT = f'{LOGIN} {DATABASE}'
 SQL_ERROR = re.compile(rb'ERROR \d+ \([0-9A-Z]{5}\) at line \d+')
 COMPLETION = b'-- Dump completed on '
+# The subcommands whose failure quotes docker's own stderr, run together into
+# one line: none of them is ever fed the dump, and docker answers them with
+# the cause (an image that is not on the host, a container that is gone).  The
+# import is fed the dump and keeps reporting the server's error alone.
+RELAYED = frozenset({'run', 'ps', 'port', 'rm'})
+CAUSE_LIMIT = 240
 
 # The protocol of the throwaway server (the docker runner, the signals, the
 # removal, the TCP-only root login) is the one of office-db-backup.py, repeated
@@ -112,15 +118,29 @@ def interruptible() -> Iterator[None]:
             signal.signal(sig, handler)
 
 
-def run_docker(argv: list[str], stdin: bytes = b'', what: str = 'docker') -> subprocess.CompletedProcess:
-    """Run one docker invocation.  Its stderr is never echoed: a failed import quotes the dump back."""
+def run_docker(argv: list[str], stdin: bytes = b'', what: str = 'docker',
+               hidden: tuple[str, ...] = ()) -> subprocess.CompletedProcess:
+    """Run one docker invocation.
+
+    On a failure the subcommands of RELAYED add docker's cause to the refusal,
+    one line long, with every value of `hidden` cut out; the others quote
+    nothing but a server error, because a failed import echoes the dump.
+    """
     try:
         result = subprocess.run([DOCKER, *argv], input=stdin, capture_output=True, check=False)
     except OSError as error:
         raise DrillError(f'{what}: {DOCKER} could not be run: {error.strerror}') from error
     if result.returncode != 0:
-        sql_error = SQL_ERROR.search(result.stderr)
-        detail = f' ({sql_error.group().decode()})' if sql_error else ''
+        detail = ''
+        if argv[0] in RELAYED:
+            text = ''.join(' '.join(result.stderr.decode('utf-8', 'replace').split()))
+            text = ''.join(char for char in text if char.isprintable())
+            for secret in hidden:
+                text = text.replace(secret, '[hidden]')
+            detail = f' ({text[:CAUSE_LIMIT]})' if text else ''
+        else:
+            sql_error = SQL_ERROR.search(result.stderr)
+            detail = f' ({sql_error.group().decode()})' if sql_error else ''
         raise DrillError(f'{what}: docker exited {result.returncode}{detail}')
     return result
 
@@ -298,13 +318,15 @@ def migrator(step: str, release: Path, child: dict[str, str]) -> int:
 def serve_copy(data: bytes, name: str, work: Path, password: str) -> int:
     """Start the throwaway server with the dump restored and the migration principal in it; return its port."""
     env_file = work / 'env'
+    root_password = secrets.token_hex(32)
     with os.fdopen(os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
-        stream.write(f'MARIADB_ROOT_PASSWORD={secrets.token_hex(32)}\nMARIADB_DATABASE={DATABASE}\n'.encode())
+        stream.write(f'MARIADB_ROOT_PASSWORD={root_password}\nMARIADB_DATABASE={DATABASE}\n'.encode())
     # --pull never: the drill runs on the image already on this host, the one
-    # production runs on; a missing image is a refusal, not a download.
+    # production runs on; a missing image is a refusal, not a download.  The
+    # password travels in the file alone, and is cut out should docker name it.
     run_docker(['run', '-d', '--pull', 'never', '--name', name, '--hostname', HOSTNAME, '--publish', PUBLISH,
                 '--env-file', str(env_file), '--tmpfs', TMPFS, IMAGE, *SERVER, f'--server-id={SERVER_ID}'],
-               what='container start')
+               what='container start', hidden=(root_password,))
     wait_ready(name)
     run_docker(['exec', '-i', name, 'sh', '-ec', IMPORT], data, 'import')
     # The password is hexadecimal: nothing in it needs quoting.
