@@ -1661,6 +1661,14 @@ jobs:
                   "test_isolated_child_uses_real_venv_site_packages",
                   "pinned wheelhouse unavailable",
               ),
+              # OP 531 (2026-12-29): the activation end-to-end suite runs on a
+              # runner with passwordless sudo, but the photo of the real Office
+              # only exists where the Office lives. Measured on run 52606701012.
+              (
+                  "tests.test_office_pair_activation_e2e",
+                  "test_activation_and_rollback_in_test_mode_leave_the_real_office_untouched",
+                  "not an Office host: there is no real Office to photograph",
+              ),
           }
           env_only_skips = 0
           runner_only_skips = set()
@@ -3873,13 +3881,14 @@ jobs:
           #   se corrige (misma cuenta). Base del runner 3934 + delta local +53 (master 6f5094b local 3932 -> rama 3985, mismo comando,
           #   MariaDB 12.3.3 efimera --network none, base LIMPIA, jax en el head de #366; las mismas 3 de test_base_por_sesion fallan
           #   en los dos por el entorno local). Sin DB no suma (usan `client`). El runner confirma el absoluto.
-          # 3987 -> 4863 (#258, fase 0 de la administracion general de la Oficina, OP 531, 2026-12-29): piso al MEDIDO del runner.
-          #   Base del runner sobre 70ef61d4 (corrida 52599359807): 4860 passed + 1 que fallo por carga del corredor
-          #   (tests/test_adjuntos_chat_endpoint.py::test_carga_e3_20_usuarios..., lazo de eventos; ajena a la rama: backend/
-          #   solo cambia en tests/) = 4861; +2 textuales del runbook (item 13) = 4863. Delta propio de la rama, por archivo:
+          # 3987 -> 4862 (#258, fase 0 de la administracion general de la Oficina, OP 531, 2026-12-29): piso al MEDIDO del runner.
+          #   Base del runner sobre 70ef61d4 (corrida 52599359807, suite con DB): 4860 passed; +2 textuales del
+          #   runbook (item 13) = 4862, y es lo que el corredor midio sobre d36030d8 (corrida 52606701012: 4862 passed,
+          #   5 skipped, 0 failed). La prueba de carga E3 (test_carga_e3_20_usuarios...) corre en su propio paso
+          #   y no entra en este conteo. Delta propio de la rama, por archivo:
           #   +59 test_office_pair_activation_e2e, +15 test_office_db_backup, +15 test_office_pair_install, +13
           #   test_office_upgrade_drill, +8 test_office_base_runtime_upgrade = +110 con DB y sin DB. El runner confirma el absoluto.
-          PISO_PASSED = 4863
+          PISO_PASSED = 4862
           MAX_SKIPS = 1
 
           print(f"colectados={total} passed={passed} skipped={skip} "
