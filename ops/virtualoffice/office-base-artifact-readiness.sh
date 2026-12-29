@@ -3,7 +3,7 @@
 set -euo pipefail
 source_repo=${1:?repository required}
 revision=${2:?full revision required}
-[[ ${3:-} == --phase && ${4:-} =~ ^(database|migration|services)$ && $revision =~ ^[0-9a-f]{40}$ ]] || exit 2
+[[ ${3:-} == --phase && ${4:-} =~ ^(database|migration|services|upgrade)$ && $revision =~ ^[0-9a-f]{40}$ ]] || exit 2
 phase=$4
 for path in /etc/axioma-office /etc/axioma-office/mariadb /var/lib/axioma-office-mariadb /var/lib/axioma-office-mariadb/secrets; do
   [[ -d $path && ! -L $path && $(stat -c '%U:%G' "$path") == root:root ]]
@@ -25,6 +25,8 @@ check_file ops/migration/runtime-table-privileges-v2.txt /usr/local/libexec/axio
 check_file ops/migration/pair_artifact_readiness.py /opt/axioma-office-pair/libexec/pair_artifact_readiness.py root:root:644
 check_file ops/virtualoffice/office-pair-exec.py /usr/local/libexec/axioma-office-pair-exec.py root:root:644
 check_file ops/virtualoffice/install-office-pair-release.py /usr/local/libexec/axioma-office-pair-install root:root:750
+check_file ops/virtualoffice/activate-office-pair-release.sh /usr/local/libexec/axioma-office-pair-activate root:root:750
+check_file ops/virtualoffice/office-db-backup.py /usr/local/libexec/axioma-office-db-backup root:root:750
 for path in /opt/axioma-office-pair /opt/axioma-office-pair/releases /opt/axioma-office-pair/libexec; do
   [[ -d $path && ! -L $path && $(stat -c '%U:%G:%a' "$path") == root:root:755 ]]
 done
@@ -42,7 +44,7 @@ systemctl show axioma-office-database.service -p DropInPaths | grep -Fqx DropInP
 [[ -f /var/lib/axioma-office-mariadb/secrets/root_password.txt &&
    ! -L /var/lib/axioma-office-mariadb/secrets/root_password.txt &&
    $(stat -c '%U:%G:%a' /var/lib/axioma-office-mariadb/secrets/root_password.txt) == root:root:600 ]]
-if [[ $phase == migration || $phase == services ]]; then
+if [[ $phase == migration || $phase == services || $phase == upgrade ]]; then
   [[ -f /etc/axioma-office/deployment.env && ! -L /etc/axioma-office/deployment.env &&
      $(stat -c '%U:%G:%a' /etc/axioma-office/deployment.env) == root:root:600 ]]
   python3 -I -S - "$revision" <<'PY'
@@ -77,7 +79,7 @@ PY
   systemctl show axioma-office-migrate.service -p DropInPaths | grep -Fqx DropInPaths=
   systemctl show axioma-office-migrate.service -p ExecStart | grep -Fq 'axioma-office-pair-exec.py office-migrate'
   env_names=(migrate)
-  if [[ $phase == services ]]; then
+  if [[ $phase == services || $phase == upgrade ]]; then
     check_file ops/virtualoffice/systemd/axioma-office-backend.service /etc/systemd/system/axioma-office-backend.service root:root:644
     systemctl show axioma-office-backend.service -p User | grep -Fqx User=officeweb
     systemctl show axioma-office-backend.service -p Group | grep -Fqx Group=officeweb
