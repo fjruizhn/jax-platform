@@ -1029,3 +1029,39 @@ def test_a_pre_ddl_rollback_whose_previous_api_does_not_answer_says_that_no_reru
     assert "the previous release is selected again and no journal remains: finish by hand from the runbook" in result.stderr
     assert "--rollback" not in result.stderr and "RECOVERY_REQUIRED" not in result.stderr
     assert not box.journal_exists() and box.selection()["jax_platform_revision"] == "a" * 40
+
+
+# Final review wave: the rollback in the two forms the runbook and its prose allow.  Every
+# rollback above went with --skip-workers, which is how a rollback refused for its missing
+# wheelhouse (exit 2, before the lock and before stopping anything) stayed out of every test.
+
+WORKER_INSTALLERS = ("install-invitation-worker-release.sh", "install-office-delivery-runtime.sh")
+
+
+def _assert_rollback_ran_no_worker_installer(box: Box) -> None:
+    assert not any(call[0].endswith(WORKER_INSTALLERS) for call in box.calls())
+
+
+@requires_sudo
+def test_rollback_as_the_runbook_writes_it_with_the_wheelhouse_and_without_skip_workers_completes(box):
+    wheelhouse = box.work / "wheelhouse"
+    wheelhouse.mkdir()
+    activated = box.activate(skip_workers=False, extra=["--worker-wheelhouse", str(wheelhouse)],
+                             JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1")
+    assert activated.returncode == 1 and box.journal()["state"] == "DDL_STARTED"
+    box.reset_calls()
+    # Point 7 of the runbook: the same command, with --rollback.
+    result = box.activate(skip_workers=False, extra=["--worker-wheelhouse", str(wheelhouse), "--rollback"], timer_active=False)
+    _assert_rollback_completed(box, result)
+    _assert_rollback_ran_no_worker_installer(box)
+
+
+@requires_sudo
+def test_rollback_without_the_wheelhouse_flag_is_accepted_and_reads_no_wheelhouse(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    box.reset_calls()
+    # Neither --skip-workers nor --worker-wheelhouse: a rollback never installs a worker, so
+    # it must not be refused for the wheelhouse a forward activation would need.
+    result = box.activate(skip_workers=False, extra=["--rollback"], timer_active=False)
+    _assert_rollback_completed(box, result)
+    _assert_rollback_ran_no_worker_installer(box)

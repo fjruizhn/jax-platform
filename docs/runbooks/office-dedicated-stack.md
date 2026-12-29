@@ -441,7 +441,9 @@ Registrar el resultado en OP 531 y en `TRASPASO.md`: `SHA`, `JAX_SHA`, los dos
 digests, la hora y las lecturas de arriba.
 
 **7 · Volver atrás.** La vuelta atrás es el mismo comando con `--rollback`,
-mientras exista el diario de esa activación. Detiene temporizador, servicio de
+mientras exista el diario de esa activación. La vuelta atrás no usa el
+wheelhouse: el activador la acepta con o sin `--worker-wheelhouse` y con
+`--skip-workers`. Detiene temporizador, servicio de
 correo, API y migrador; repone la selección y `current` del release anterior;
 corre el migrador anterior dentro de una ventana; repone auxiliares y unidades
 desde la instantánea tomada antes del cambio; corre el provisionador anterior;
@@ -455,7 +457,7 @@ activación ya terminó, no hay diario y responde `nothing to roll back`.
 sudo /usr/local/libexec/axioma-office-pair-activate --release "/opt/jax-platform-pair/releases/$SHA-$JAX_SHA" \
   --source "$SOURCE" --revision "$SHA" --expected-jax-sha "$JAX_SHA" \
   --expected-manifest-sha256 "$PAIR_MANIFEST_SHA256" --previous-manifest-sha256 "$PREVIOUS_MANIFEST_SHA256" \
-  --measured-grantee-host "$MEASURED_HOST" --rollback
+  --measured-grantee-host "$MEASURED_HOST" --worker-wheelhouse "$WHEELHOUSE" --rollback
 ```
 
 Después, comprobar como en el punto 6 con el `current` anotado en el punto 2.

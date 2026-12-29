@@ -127,6 +127,21 @@ def test_upgrade_runbook_names_only_flags_the_activator_accepts_and_only_lines_i
     assert refused in section and refused in installer
 
 
+def test_upgrade_runbook_rolls_back_with_the_same_command_as_the_activation():
+    runbook = (SCRIPT.parents[2] / "docs/runbooks/office-dedicated-stack.md").read_text(encoding="utf-8")
+    section = runbook[runbook.index("## 5. Actualizar a otro release"):]
+    joined = " ".join(line.rstrip("\\") for line in section.splitlines())
+    # The install line of point 3 ends in the name of the tool: it captures nothing.
+    commands = [command.split() for command in re.findall(r"axioma-office-pair-activate\s+([^`\n]*)", joined) if command.strip()]
+    rollbacks = [command for command in commands if "--rollback" in command]
+    forwards = [command for command in commands if "--rollback" not in command]
+    assert len(rollbacks) == 1 and len(forwards) == 1
+    wheelhouse = forwards[0].index("--worker-wheelhouse")
+    assert forwards[0][wheelhouse + 1] == '"$WHEELHOUSE"'
+    # The way back is literally the way forward with --rollback: the wheelhouse included.
+    assert rollbacks[0][:-1] == forwards[0] and rollbacks[0][-1] == "--rollback"
+
+
 def test_upgrade_runbook_restore_keeps_the_live_password_hashes_inside_the_server():
     runbook = (SCRIPT.parents[2] / "docs/runbooks/office-dedicated-stack.md").read_text(encoding="utf-8")
     backup = (SCRIPT.parents[2] / "ops/virtualoffice/office-db-backup.py").read_text(encoding="utf-8")

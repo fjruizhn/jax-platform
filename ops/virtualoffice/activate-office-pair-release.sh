@@ -147,7 +147,10 @@ fi
 # audited mode, before anything is stopped.  The installer of each tool checks
 # its own inputs again.
 [[ -d $SOURCE && ! -L $SOURCE ]] || { echo 'source repository is absent or a symlink' >&2; exit 2; }
-if [[ $skip_workers == 0 ]]; then
+# The wheelhouse serves step 12 only, which a rollback never reaches: refusing a rollback
+# for it (exit 2, before the lock and before stopping anything) left the operator of a stopped
+# Office without the way back the runbook names.
+if [[ $rollback == 0 && $skip_workers == 0 ]]; then
   [[ -d $WHEELHOUSE && ! -L $WHEELHOUSE ]] || { echo 'worker wheelhouse is absent or a symlink' >&2; exit 2; }
 fi
 require_tool() {  # $1 path, $2 what, $3 script | env
