@@ -1,12 +1,18 @@
 """The Office database backup exists only once a restore of it has been proven (OP 531)."""
 from __future__ import annotations
 
+from datetime import datetime, timezone
+import errno
 import hashlib
 import importlib.util
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
 import sys
+import tempfile
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -20,8 +26,11 @@ SCRIPT = Path(__file__).resolve().parents[2] / "ops/virtualoffice/office-db-back
 FAKE_DOCKER = r'''#!__PYTHON__
 """Logged docker stand-in: every answer comes from docker-config.json."""
 import json
+import os
 from pathlib import Path
+import re
 import sys
+import time
 
 here = Path(__file__).resolve().parent
 config = json.loads((here / "docker-config.json").read_text(encoding="utf-8"))
@@ -29,8 +38,13 @@ state_file = here / "docker-state.json"
 state = json.loads(state_file.read_text(encoding="utf-8")) if state_file.exists() else {"live_counts": 0}
 argv = sys.argv[1:]
 stdin = sys.stdin.buffer.read() if "-i" in argv else b""
+entry = {"argv": argv, "stdin": stdin.decode("utf-8", "replace")}
+if argv[0] == "run":
+    # What the host shows of the throwaway password's file when the container starts.
+    entry["env_file"] = argv[argv.index("--env-file") + 1]
+    entry["env_file_mode"] = os.stat(entry["env_file"]).st_mode & 0o777
 with (here / "docker-calls.jsonl").open("a", encoding="utf-8") as log:
-    log.write(json.dumps({"argv": argv, "stdin": stdin.decode("utf-8", "replace")}) + "\n")
+    log.write(json.dumps(entry) + "\n")
 
 
 def leave(code, out=b"", err=b""):
@@ -56,6 +70,7 @@ if command == "exec":
         leave(0, config["dump"].encode("latin-1"))
     if "--batch --skip-column-names" not in script:
         # The only command without the batch client is the import into the restore container.
+        time.sleep(config["import_seconds"])
         if config["import_fails"]:
             leave(1, err=b"ERROR 1064 (42000) at line 3 in file: '<stdin>': near 'KABOOM'\n")
         leave(0)
@@ -85,11 +100,16 @@ if command == "exec":
 if command == "run":
     leave(0, b"0" * 64 + b"\n")
 if command == "rm":
+    state["removed"] = rest[-1]
+    save()
     leave(0)
 if command == "ps":
-    # Docker prints the names the filter selects; a leftover container is one of them.
-    name = next(arg.split("=", 1)[1].strip("^$") for arg in rest if arg.startswith("name="))
-    leave(0, (name + "\n").encode() if config["leftover_after_rm"] else b"")
+    # Docker prints the names its name filter selects; whatever exists is one of them.
+    pattern = next(arg.split("=", 1)[1] for arg in rest if arg.startswith("name="))
+    names = list(config["existing_containers"])
+    if config["leftover_after_rm"] and "removed" in state:
+        names.append(state["removed"])
+    leave(0, "".join(f"{name}\n" for name in names if re.search(pattern, name)).encode())
 leave(64, err=b"unexpected docker subcommand\n")
 '''
 
@@ -104,7 +124,9 @@ class FakeDocker:
     restored = live_before
     server_id = "771"
     import_fails = False
+    import_seconds = 0
     leftover_after_rm = False
+    existing_containers = ()
 
     def __init__(self, path: Path):
         self._path = path
@@ -121,17 +143,21 @@ class FakeDocker:
         self._config.write_text(json.dumps({
             "dump": self.dump_bytes.decode("latin-1"), "live_before": self.live_before,
             "live_after": self.live_after, "restored": self.restored, "server_id": self.server_id,
-            "import_fails": self.import_fails, "leftover_after_rm": self.leftover_after_rm,
+            "import_fails": self.import_fails, "import_seconds": self.import_seconds,
+            "leftover_after_rm": self.leftover_after_rm, "existing_containers": list(self.existing_containers),
         }), encoding="utf-8")
 
     def install(self):
         self._path.write_text(FAKE_DOCKER.replace("__PYTHON__", sys.executable), encoding="utf-8")
         self._path.chmod(0o755)
 
-    def calls(self) -> list[list[str]]:
+    def log(self) -> list[dict]:
         if not self._calls.exists():
             return []
-        return [json.loads(line)["argv"] for line in self._calls.read_text(encoding="utf-8").splitlines()]
+        return [json.loads(line) for line in self._calls.read_text(encoding="utf-8").splitlines()]
+
+    def calls(self) -> list[list[str]]:
+        return [entry["argv"] for entry in self.log()]
 
 
 @pytest.fixture
@@ -222,3 +248,139 @@ def test_receipt_is_json_with_sha256(rig, capsys):
     assert receipt["restore_test"] == "ok" and receipt["server_id"] == 771
     assert receipt["sha256"] == hashlib.sha256(Path(receipt["dump"]).read_bytes()).hexdigest()
     assert Path(receipt["dump"]).stat().st_mode & 0o777 == 0o600
+
+
+def test_failed_publication_leaves_the_output_dir_untouched(rig, monkeypatch, capsys):
+    real_fsync, real_link = os.fsync, os.link
+    fsyncs = []
+
+    def no_space_on_the_sidecar_fsync(fd):
+        fsyncs.append(fd)
+        if len(fsyncs) == 2:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_fsync(fd)
+
+    def no_space_on_the_sidecar_link(source, destination, **options):
+        if str(destination).endswith(".sha256"):
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_link(source, destination, **options)
+
+    # Each way the sidecar can fail, twice: write() on its own, and the whole
+    # run through the command line.  Neither may leave anything behind.
+    # The dump is complete on disk and the sidecar cannot be written: nothing may land.
+    # Then the dump has landed under its final name and the sidecar cannot: the dump must go too.
+    original = {"fsync": os.fsync, "link": os.link}
+    moment = datetime(2026, 12, 28, 23, 59, 59, tzinfo=timezone.utc)
+    statuses, leftovers = [], []
+    for attribute, broken in (("fsync", no_space_on_the_sidecar_fsync), ("link", no_space_on_the_sidecar_link)):
+        monkeypatch.setattr(rig.module.os, attribute, broken)
+        with pytest.raises(rig.module.BackupError, match="No space left on device"):
+            rig.module.write(b"-- Dump completed on x\n", rig.out, moment)
+        assert [path.name for path in rig.out.iterdir()] == []
+        fsyncs.clear()
+        statuses.append(rig.module.run(["--output-dir", str(rig.out)]))
+        leftovers.append([path.name for path in rig.out.iterdir()])
+        monkeypatch.setattr(rig.module.os, attribute, original[attribute])
+    lines = capsys.readouterr().err.splitlines()
+    assert statuses == [1, 1]
+    assert [line.startswith("office backup refused:") for line in lines] == [True, True]
+    assert leftovers == [[], []]
+
+
+def test_unexpected_error_is_a_refusal_without_traceback(rig, monkeypatch, capsys):
+    real_publish = rig.module.publish
+
+    def publish_until_the_receipt(output_dir, name, payload):
+        # The dump and its sidecar have landed by the time the receipt is
+        # written, so an empty output directory afterwards means the cleanup ran.
+        if name == "receipt.json":
+            raise RuntimeError("secreto")
+        real_publish(output_dir, name, payload)
+
+    monkeypatch.setattr(rig.module, "publish", publish_until_the_receipt)
+    assert rig.module.run(["--output-dir", str(rig.out)]) == 1
+    err = capsys.readouterr().err
+    assert "office backup refused: unexpected error (RuntimeError)" in err
+    assert "secreto" not in err and "Traceback" not in err
+    assert list(rig.out.iterdir()) == []
+
+
+def test_restore_test_refuses_while_a_leftover_container_exists(rig):
+    rig.fake.existing_containers = ["axioma-office-restore-test-999-1"]
+    with pytest.raises(rig.module.BackupError, match="axioma-office-restore-test-999-1") as refusal:
+        rig.module.restore_test(b"-- Dump completed on x\n")
+    assert "docker rm -f axioma-office-restore-test-999-1" in str(refusal.value)
+    assert [call[0] for call in rig.fake.calls()] == ["ps"]
+
+
+# The redirections of `rig`, for a process of its own: the script under test,
+# loaded with the fake docker and the temporary files, entered through the
+# command line.
+OWN_PROCESS = r'''
+import importlib.util, os, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("office_db_backup_signal_test", sys.argv[1])
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+module.DOCKER, module.COMPOSE_ENV = sys.argv[2], Path(sys.argv[3])
+module.OWNER = (os.getuid(), os.getgid())
+module.os.geteuid = lambda: 0
+sys.exit(module.run(["--output-dir", sys.argv[4]]))
+'''
+
+
+def test_sigterm_during_the_restore_test_still_removes_the_container(rig, tmp_path):
+    rig.fake.import_seconds = 60
+    process = subprocess.Popen(
+        [sys.executable, "-I", "-c", OWN_PROCESS, str(SCRIPT), rig.module.DOCKER,
+         str(rig.module.COMPOSE_ENV), str(rig.out)],
+        env={**os.environ, "TMPDIR": str(tmp_path)}, start_new_session=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 30
+        importing = None
+        while importing is None:
+            assert process.poll() is None, "the backup exited before it reached the import"
+            assert time.monotonic() < deadline, "the backup never reached the import"
+            importing = next((call[2] for call in rig.fake.calls()
+                              if len(call) == 6 and call[5] == rig.module.RESTORE_IMPORT), None)
+            time.sleep(0.02)
+        process.send_signal(signal.SIGTERM)
+        _, err = process.communicate(timeout=30)
+    finally:
+        # The sleeping fake docker belongs to that process group.
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait()
+    assert process.returncode != 0
+    calls = rig.fake.calls()
+    assert ["rm", "-f", importing] in calls
+    assert ["ps", "-a", "--filter", f"name={importing}", "--format", "{{.Names}}"] in calls
+    assert b"office backup refused: interrupted by SIGTERM" in err
+    assert list(tmp_path.glob("office-backup-restore-*")) == []
+    assert list(rig.out.iterdir()) == []
+
+
+def test_restore_test_password_never_reaches_argv(rig, monkeypatch):
+    created = []
+    real_mkdtemp = tempfile.mkdtemp
+
+    def recording_mkdtemp(*args, **kwargs):
+        created.append(real_mkdtemp(*args, **kwargs))
+        return created[-1]
+
+    monkeypatch.setattr(rig.module.tempfile, "mkdtemp", recording_mkdtemp)
+    assert rig.module.restore_test(b"-- Dump completed on x\n") == rig.fake.restored
+    rig.fake.import_fails = True
+    with pytest.raises(rig.module.BackupError, match="restore test failed"):
+        rig.module.restore_test(b"-- Dump completed on x\n")
+    # The staging directory of each call, the one that held the password file, is gone.
+    assert len(created) == 2 and not any(Path(path).exists() for path in created)
+    for call in rig.fake.calls():
+        assert not {"-e", "--env"} & set(call)
+        assert not any(element.startswith("MARIADB_ROOT_PASSWORD=") for element in call)
+    starts = [entry for entry in rig.fake.log() if entry["argv"][0] == "run"]
+    assert [Path(entry["env_file"]).parent for entry in starts] == [Path(path) for path in created]
+    assert [entry["env_file_mode"] for entry in starts] == [0o600, 0o600]

@@ -6,11 +6,16 @@ hashes are redacted, and a throwaway container restores the redacted dump and
 counts what came back.  Only when those counts sit within the live counts taken
 around the dump is anything written to the output directory, together with a
 receipt.  The root password never leaves the production container: every
-command reads it from the secret mounted there.  OP 531.
+command reads it from the secret mounted there.  Whatever fails, short of a
+SIGKILL, the output directory ends as it began; during the restore test SIGTERM
+and SIGHUP unwind the run instead of killing it, so the throwaway container
+never outlives it.  OP 531.
 """
 from __future__ import annotations
 
 import argparse
+from collections.abc import Iterator
+import contextlib
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -19,6 +24,7 @@ from pathlib import Path
 import re
 import secrets
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -64,7 +70,33 @@ POLL_SECONDS = 1
 
 
 class BackupError(RuntimeError):
-    """The backup is refused: nothing has been written to the output directory."""
+    """The backup is refused: nothing has been left in the output directory."""
+
+
+class Interrupted(BaseException):
+    """SIGTERM or SIGHUP reached the process: unwind, so that every finally runs.
+
+    Not an Exception on purpose: nothing that catches ordinary errors, or
+    refusals, may swallow it on the way out.
+    """
+
+    def __init__(self, number: int) -> None:
+        self.name = signal.Signals(number).name
+        super().__init__(self.name)
+
+
+@contextlib.contextmanager
+def interruptible() -> Iterator[None]:
+    """While active, SIGTERM and SIGHUP raise Interrupted instead of killing the process outright."""
+    def raise_interrupted(number: int, _frame) -> None:
+        raise Interrupted(number)
+
+    previous = {sig: signal.signal(sig, raise_interrupted) for sig in (signal.SIGTERM, signal.SIGHUP)}
+    try:
+        yield
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
 
 
 def run_docker(argv: list[str], stdin: bytes = b'', what: str = 'docker') -> subprocess.CompletedProcess:
@@ -133,28 +165,43 @@ def restore_admin(container: str, sql: str) -> str:
     return run_docker(command, sql.encode(), f'restore test failed (query on {container})').stdout.decode()
 
 
+def leftovers() -> list[str]:
+    """Restore test containers of earlier runs still on the host, by name."""
+    listed = run_docker(['ps', '-a', '--filter', f'name={RESTORE_PREFIX}', '--format', '{{.Names}}'],
+                        what='listing restore test containers of earlier runs').stdout.decode().split()
+    return [name for name in listed if name.startswith(RESTORE_PREFIX)]
+
+
 def restore_test(data: bytes, image: str = IMAGE) -> dict[str, int]:
     """Restore the redacted dump into a throwaway container and count what came back."""
-    name = f'{RESTORE_PREFIX}{os.getpid()}-{int(time.time())}'
-    staging = Path(tempfile.mkdtemp(prefix='office-backup-restore-'))
-    try:
-        env_file = staging / 'env'
-        payload = f'MARIADB_ROOT_PASSWORD={secrets.token_urlsafe(32)}\nMARIADB_DATABASE={DATABASE}\n'
-        with os.fdopen(os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
-            stream.write(payload.encode())
-        # --pull never: the restore runs on the image already on this host,
-        # the one production runs on; a missing image is a refusal, not a download.
-        run_docker(['run', '-d', '--pull', 'never', '--name', name, '--network', 'none', '--env-file', str(env_file),
-                '--tmpfs', RESTORE_TMPFS, image, *RESTORE_SERVER], what='restore test failed (container start)')
-        wait_ready(name)
-        run_docker(['exec', '-i', name, 'sh', '-ec', RESTORE_IMPORT], data, 'restore test failed (import)')
-        return count_with(name, restore_admin)
-    finally:
+    with interruptible():
+        earlier = leftovers()
+        if earlier:
+            # Never removed here: the container of another run belongs to that run.
+            names = ' '.join(earlier)
+            raise BackupError(f'restore test container of an earlier run is still present: {names}; '
+                              f'remove it with docker rm -f {names}')
+        name = f'{RESTORE_PREFIX}{os.getpid()}-{int(time.time())}'
+        staging_dir = Path(tempfile.mkdtemp(prefix='office-backup-restore-'))
         try:
-            remove(name)
+            env_file = staging_dir / 'env'
+            payload = f'MARIADB_ROOT_PASSWORD={secrets.token_urlsafe(32)}\nMARIADB_DATABASE={DATABASE}\n'
+            with os.fdopen(os.open(env_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), 'wb') as stream:
+                stream.write(payload.encode())
+            # --pull never: the restore runs on the image already on this host,
+            # the one production runs on; a missing image is a refusal, not a download.
+            run_docker(['run', '-d', '--pull', 'never', '--name', name, '--network', 'none',
+                        '--env-file', str(env_file), '--tmpfs', RESTORE_TMPFS, image, *RESTORE_SERVER],
+                       what='restore test failed (container start)')
+            wait_ready(name)
+            run_docker(['exec', '-i', name, 'sh', '-ec', RESTORE_IMPORT], data, 'restore test failed (import)')
+            return count_with(name, restore_admin)
         finally:
-            # The password in the file is throwaway and its container is gone by now.
-            shutil.rmtree(staging, ignore_errors=True)
+            try:
+                remove(name)
+            finally:
+                # The password in the file is throwaway and its container is gone by now.
+                shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def wait_ready(name: str) -> None:
@@ -202,25 +249,58 @@ def verify_restore(restored: dict, before: dict, after: dict) -> None:
                               f'{before[key]} to {after[key]}')
 
 
-def publish(output_dir: Path, name: str, payload: bytes) -> None:
-    """Land one file under its final name only once it is complete on disk."""
-    final = output_dir / name
-    staging = output_dir / f'.{name}.{os.getpid()}.tmp'
+def dump_name(now: datetime) -> str:
+    return f'{DATABASE}-{now:%Y%m%dT%H%M%SZ}.sql'
+
+
+def staging(name: str) -> str:
+    """The private name a file of this run is written under until it is complete."""
+    return f'.{name}.{os.getpid()}.tmp'
+
+
+def stage(output_dir: Path, name: str, payload: bytes) -> Path:
+    """Write one file under its staging name, complete and synced on disk."""
+    staged = output_dir / staging(name)
     try:
-        fd = os.open(staging, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        fd = os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd, 'wb') as stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
             os.fchmod(stream.fileno(), 0o600)
-        # A hard link refuses an existing name: one backup never overwrites another.
-        os.link(staging, final)
+    except OSError as error:
+        raise BackupError(f'could not write {output_dir / name}: {error.strerror}') from error
+    return staged
+
+
+def land(staged: Path, final: Path) -> None:
+    """Give a staged file its final name; a hard link refuses an existing name, so no backup overwrites another."""
+    try:
+        os.link(staged, final)
     except FileExistsError as error:
         raise BackupError(f'{final} already exists') from error
     except OSError as error:
-        raise BackupError(f'could not write {final}: {error.strerror}') from error
-    finally:
-        Path(staging).unlink(missing_ok=True)
+        raise BackupError(f'could not publish {final}: {error.strerror}') from error
+
+
+def discard(output_dir: Path, name: str) -> None:
+    """Take the output directory back to empty: it was empty when the run started."""
+    files = (name, name + '.sha256', 'receipt.json')
+    for leftover in files + tuple(staging(file) for file in files):
+        try:
+            os.unlink(output_dir / leftover)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise BackupError(f'{output_dir / leftover} is still there after a failed run: '
+                              f'{error.strerror}') from error
+
+
+def publish(output_dir: Path, name: str, payload: bytes) -> None:
+    """Land one file under its final name only once it is complete on disk."""
+    staged = stage(output_dir, name, payload)
+    land(staged, output_dir / name)
+    staged.unlink()
 
 
 def sync_dir(path: Path) -> None:
@@ -235,12 +315,20 @@ def sync_dir(path: Path) -> None:
 
 
 def write(data: bytes, output_dir: Path, now: datetime) -> tuple[Path, str]:
-    """Write the redacted dump and its sha256 sidecar; return the dump path and its digest."""
-    name = f'{DATABASE}-{now:%Y%m%dT%H%M%SZ}.sql'
+    """Publish the redacted dump and its sha256 sidecar together or not at all; return path and digest."""
+    name = dump_name(now)
     digest = hashlib.sha256(data).hexdigest()
-    publish(output_dir, name, data)
-    publish(output_dir, name + '.sha256', f'{digest}  {name}\n'.encode())
-    sync_dir(output_dir)
+    try:
+        staged_dump = stage(output_dir, name, data)
+        staged_sidecar = stage(output_dir, name + '.sha256', f'{digest}  {name}\n'.encode())
+        land(staged_dump, output_dir / name)
+        land(staged_sidecar, output_dir / (name + '.sha256'))
+        staged_dump.unlink()
+        staged_sidecar.unlink()
+        sync_dir(output_dir)
+    except BaseException:
+        discard(output_dir, name)
+        raise
     return output_dir / name, digest
 
 
@@ -333,33 +421,42 @@ def main(argv=None) -> int:
     restored = restore_test(clean, args.image)
     verify_restore(restored, before, after)
     now = datetime.now(timezone.utc)
-    dump_path, digest = write(clean, output_dir, now)
-    receipt = {
-        'dump': str(dump_path), 'sha256': digest, 'bytes': len(clean),
-        'tables': sum(key.startswith('table:') for key in restored),
-        'routines': restored['routines'], 'triggers': restored['triggers'],
-        'restore_test': 'ok', 'server_id': actual, 'finished_at': f'{now:%Y-%m-%dT%H:%M:%SZ}',
-    }
-    line = json.dumps(receipt, separators=(',', ':'))
     try:
+        dump_path, digest = write(clean, output_dir, now)
+        receipt = {
+            'dump': str(dump_path), 'sha256': digest, 'bytes': len(clean),
+            'tables': sum(key.startswith('table:') for key in restored),
+            'routines': restored['routines'], 'triggers': restored['triggers'],
+            'restore_test': 'ok', 'server_id': actual, 'finished_at': f'{now:%Y-%m-%dT%H:%M:%SZ}',
+        }
+        line = json.dumps(receipt, separators=(',', ':'))
         publish(output_dir, 'receipt.json', (line + '\n').encode())
         sync_dir(output_dir)
     except BaseException:
-        # The directory was empty when this run started, so all of it is this backup.
-        for leftover in (output_dir / 'receipt.json', output_dir / (dump_path.name + '.sha256'), dump_path):
-            try:
-                leftover.unlink(missing_ok=True)
-            except OSError:
-                pass
+        # The names follow from `now`, so they are known even when write itself raised.
+        discard(output_dir, dump_name(now))
         raise
     sys.stdout.write(line + '\n')
     return 0
 
 
-if __name__ == '__main__':
+def run(argv=None) -> int:
+    """The command line: 0, or 1 after a single refusal line on stderr."""
     try:
-        status = main()
+        return main(argv)
     except BackupError as error:
-        sys.stderr.write(f'office backup refused: {error}\n')
-        status = 1
-    raise SystemExit(status)
+        return refuse(str(error))
+    except Interrupted as error:
+        return refuse(f'interrupted by {error.name}')
+    except Exception as error:
+        # Only the type: a message can carry a path or data, and a traceback both.
+        return refuse(f'unexpected error ({type(error).__name__})')
+
+
+def refuse(reason: str) -> int:
+    sys.stderr.write(f'office backup refused: {reason}\n')
+    return 1
+
+
+if __name__ == '__main__':
+    raise SystemExit(run())
