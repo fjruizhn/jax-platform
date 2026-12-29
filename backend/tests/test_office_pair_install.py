@@ -341,7 +341,6 @@ def test_upgrade_runbook_restore_chooses_the_newest_receipt_of_the_revision():
     assert "más antiguo" not in _upgrade_section() and "oldest" not in _upgrade_section()
 
 
-
 def install(tmp_path, monkeypatch, platform_sha, *extra) -> dict:
     """Run the installer once against the disposable tree that the calls of a test share.
 
