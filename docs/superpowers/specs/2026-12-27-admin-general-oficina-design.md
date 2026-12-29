@@ -1,6 +1,6 @@
 # Administración general de la Oficina · diseño · 2026-12-27
 
-**Autora:** Ada (GLM) · **Estado:** BORRADOR, pendiente de aprobación de Fernando · **Nada de esto está construido.**
+**Autora:** Ada (GLM) · **Estado:** APROBADO por Fernando el 28-dic-2026 («sí a las 3»: las tres decisiones de §12, afirmativas) · **Nada de esto está construido todavía.**
 **Encargo:** Fernando, 27-dic-2026: «crear una plataforma de administración completa de las cosas comunes de la oficina, un sistema de permisos para varios administradores».
 **Dónde se registra:** OpenProject OP 531 (administración de la Oficina) e OP 358 (retomo de la Oficina).
 **Revisión:** pasó una revisión de constructor el 27-dic; sus cinco correcciones están incorporadas.
@@ -98,7 +98,7 @@ Por qué A: es el mínimo cambio de datos, da el alcance fino que pide Fernando,
 
 **Llamadas mías (técnicas, reversibles):** el enfoque A; la lista y el nombre de las áreas; el menú y las pantallas; la regla de compatibilidad de la delegación antigua; solo el superadministrador nombra administradores (esta versión); el segundo factor sigue opcional y lo sensible exige reconfirmar; la fase 0 como prerrequisito.
 
-**Pendientes de Fernando:** las tres preguntas de §12.
+**Decididas por Fernando (28-dic-2026, «sí a las 3»):** las tres preguntas de §12, todas afirmativas; y las dos que yo daba por decididas quedan confirmadas.
 
 ## 7. Sistema de permisos
 
@@ -119,13 +119,13 @@ Cada área es un valor de `office_admin_delegation.capability`. Las filas se con
 | Área | Capacidad | Quien la tenga, puede |
 |---|---|---|
 | Personas | `ADMINISTER_PEOPLE` | Ver el directorio completo, invitar cuentas, reenviar una invitación, suspender y reactivar **colaboradores**, dar y quitar acceso a proyectos con los mismos límites de rol que hoy exige el servidor. |
-| Proyectos | `ADMINISTER_PROJECTS` | Ver todos los proyectos (nombre, estado, vertical, miembros), editar sus datos, archivar y reabrir, cambiar de vertical, administrar miembros e invitaciones de cualquiera. **No lee el contenido** de un proyecto ni toca sus agentes. Crear proyectos: pendiente de §12.3. |
-| Motores y llaves | `ADMINISTER_ENGINES` | Dar de alta, activar y desactivar motores, rotar su llave, probarlos y fijar los límites globales de ejecución de agentes. Sujeto a §12.1. |
+| Proyectos | `ADMINISTER_PROJECTS` | Ver todos los proyectos (nombre, estado, vertical, miembros), editar sus datos, archivar y reabrir, cambiar de vertical, administrar miembros e invitaciones de cualquiera. **No lee el contenido** de un proyecto ni toca sus agentes. **Crea proyectos** en su oficina (decidido, §12.3). |
+| Motores y llaves | `ADMINISTER_ENGINES` | Dar de alta, activar y desactivar motores, rotar su llave, probarlos y fijar los límites globales de ejecución de agentes (decidido, §12.1). |
 | Correo | `ADMINISTER_MAIL` | Configurar y probar el correo saliente; ver la bandeja de salidas. |
 | Apariencia | `ADMINISTER_APPEARANCE` | Cambiar el nombre del sistema, el idioma y el tema por defecto. |
 | Registro | `VIEW_ACTIVITY_LOG` | Leer el registro de actividad. |
 
-**Solo el superadministrador** (no delegable en esta versión): la pantalla **Permisos** (marcar áreas, cambiar el rol global, nombrar o quitar superadministradores); suspender, reactivar o revocar a otro administrador o superadministrador; revocar definitivamente una cuenta; reiniciar el segundo factor de otra persona (si Fernando lo aprueba, §12.2).
+**Solo el superadministrador** (no delegable en esta versión): la pantalla **Permisos** (marcar áreas, cambiar el rol global, nombrar o quitar superadministradores); suspender, reactivar o revocar a otro administrador o superadministrador; revocar definitivamente una cuenta; reiniciar el segundo factor de otra persona (decidido, §12.2).
 
 ### 7.3 Reglas del servidor
 
@@ -211,7 +211,7 @@ Ruta padre `/virtual-office/admin` con layout propio (una ventana de alto, menú
 
 **Proyectos.** Todos los proyectos, con buscador y filtros (estado, vertical). Acciones: editar datos, archivar y reabrir, cambiar de vertical, abrir miembros e invitaciones. Arregla el defecto de §4.4: el servidor calcula `manage_agents` en el detalle del proyecto para quien ya puede ver sus agentes.
 
-**Motores y llaves** (sujeto a §12.1). Lista de motores: nombre, modelo, estado, antigüedad de su llave y último resultado de prueba. Alta: se elige un modelo **del catálogo de la oficina** y el proveedor ya registrado; nunca se teclea una URL ni un identificador de modelo. Activar y desactivar: no se desactiva el único motor con agentes vinculados. **Rotar la llave** es una sola acción: se escribe la credencial nueva cifrada, se vuelve a sellar el motor con ella en la misma transacción y la anterior queda en el solapamiento breve que ya usa la rotación del catálogo; la llave se teclea una vez y **no vuelve a mostrarse**. No se ofrece «quitar la llave» de un motor activo: se rota, o se desactiva el motor primero. **Límites de agentes**: un solo formulario global (tokens, tamaño, carreras por ventana, concurrencia, tiempos), con topes fijos.
+**Motores y llaves** (decidido, §12.1). Lista de motores: nombre, modelo, estado, antigüedad de su llave y último resultado de prueba. Alta: se elige un modelo **del catálogo de la oficina** y el proveedor ya registrado; nunca se teclea una URL ni un identificador de modelo. Activar y desactivar: no se desactiva el único motor con agentes vinculados. **Rotar la llave** es una sola acción: se escribe la credencial nueva cifrada, se vuelve a sellar el motor con ella en la misma transacción y la anterior queda en el solapamiento breve que ya usa la rotación del catálogo; la llave se teclea una vez y **no vuelve a mostrarse**. No se ofrece «quitar la llave» de un motor activo: se rota, o se desactiva el motor primero. **Límites de agentes**: un solo formulario global (tokens, tamaño, carreras por ventana, concurrencia, tiempos), con topes fijos.
 
 **Correo.** La pantalla actual (`AdminSmtp` dentro del proceso de la oficina) más una bandeja de salidas: destinatario, tipo de correo, estado, fecha y código de error. Las contraseñas nunca se leen.
 
@@ -240,6 +240,9 @@ Ruta padre `/virtual-office/admin` con layout propio (una ventana de alto, menú
 | `GET /admin/agent-limits` · `PUT /admin/agent-limits` | Motores | leer · fijar los límites globales |
 | `GET /admin/mail/outbox` | Correo | bandeja de salidas |
 | `GET /admin/appearance` · `PUT /admin/appearance` | Apariencia | leer · guardar |
+| `POST /people/{user_id}/mfa-reset` | solo superadm. | reiniciar el segundo factor de otra persona (§12.2) |
+
+Crear proyectos (`POST /projects`) pasa de «solo superadministrador» a «superadministrador, o administrador con el área Proyectos»; cambian las dos comprobaciones (`projects.py:94-96`, `namespace_adapter.py:38-39`), conservando la regla de que cada quien crea solo en su propia oficina. El reinicio del segundo factor ajeno es una ruta nueva bajo `/api/virtual-office/`; la clásica `/api/auth/mfa/root-reset` sigue oculta en el proceso de la oficina, como hoy.
 
 Las 4 rutas de correo cambian **solo su puerta**: pasan de «solo superadministrador» a «superadministrador, o administrador con el área Correo». El bloqueo de la autoridad bajo cursor hasta terminar el efecto se conserva intacto.
 
@@ -257,7 +260,7 @@ Cada ruta nueva resuelve la autoridad **bajo el mismo cursor de la transacción*
 1. Ampliar `chk_office_admin_delegation_capability` a las seis capacidades nuevas (la forma de la tabla no cambia). Revisar si el arranque atesta esta tabla y, en tal caso, actualizar la atestación.
 2. Ampliar `chk_office_account_profile_status` con `SUSPENDED`.
 3. Ampliar los tres candados de `office_people_authority_event` (§7.3.9).
-4. **Manifiesto de privilegios del proceso web, versión 3** (solo si Fernando aprueba §12.1): `office_engine INSERT,UPDATE` y `office_agent_runtime_config UPDATE` salen de la lista de prohibidas y entran al manifiesto; `office_project_vertical` gana `UPDATE`. Se provisionan por la vía de root dentro del procedimiento de actualización (fase 0), porque el arranque exige la coincidencia exacta de privilegios y revisión.
+4. **Manifiesto de privilegios del proceso web, versión 3** (aprobado, §12.1): `office_engine INSERT,UPDATE` y `office_agent_runtime_config UPDATE` salen de la lista de prohibidas y entran al manifiesto; `office_project_vertical` gana `UPDATE`. Se provisionan por la vía de root dentro del procedimiento de actualización (fase 0), porque el arranque exige la coincidencia exacta de privilegios y revisión.
 5. Índices para el registro por fecha: `(tenant_id, occurred_at)` en `office_authorization_event` y sus equivalentes en las otras fuentes. Hoy existen `(project_id, tenant_id, occurred_at)` y `(actor_user_id, occurred_at)`; ninguno sirve un filtro por oficina y fecha. `EXPLAIN` real antes de darlos por buenos.
 6. El estado archivado ya existe en el esquema: no hay cambio de datos, solo la operación (§9.4).
 7. Cada cambio sube `office_schema_revision`.
@@ -279,17 +282,19 @@ Mismas reglas que el resto de la Oficina: solo tokens; contraste medido en los 4
 - **Acciones sensibles:** sin reconfirmación no se ejecutan; con ella sí.
 - **Recibos:** cada acción nueva escribe su renglón en la misma transacción; un renglón sin evento de autorización enlazado lo rechaza el trigger.
 - **Motores:** rotar deja el motor utilizable con la credencial nueva; desactivar el único motor con agentes vinculados se rechaza.
+- **Crear proyectos:** lo crea el superadministrador y el administrador con el área Proyectos, cada uno solo en su oficina; no lo crea otro administrador ni un colaborador.
+- **Segundo factor ajeno:** solo el superadministrador lo reinicia, con reconfirmación y recibo; la persona puede volver a activarlo después.
 - **Esquema y privilegios:** instalar desde cero y migrar desde la revisión anterior dan el mismo resultado; el arranque rechaza privilegios que no coincidan con el manifiesto.
 - **Carga (antes de publicar, con usuario autenticado):** listar personas y proyectos, y el registro con 100 000 eventos. Se registra p95, peticiones por segundo y punto de degradación en la Biblioteca, con fecha.
 - Pisos exactos de CI: se re-miden sobre `main` al integrar.
 
-## 12. Preguntas para Fernando
+## 12. Decisiones de Fernando (28-dic-2026, «sí a las 3»)
 
-1. **¿Motores y llaves se administran desde la web?** Hoy el código lo impide a propósito: las tablas están prohibidas al proceso web (commit del 20-oct a nombre de Fernando) y dice que «el navegador nunca suministra URL, credencial ni id de modelo». Tu visión del 24-oct es que el administrador cargue sus credenciales, y sin esto la Oficina no es autónoma: cada llave nueva o rotación exige una terminal. *Recomiendo sí*, con el contrato cambiado solo en esto: el navegador puede entregar **una llave para el proveedor ya registrado**, cifrada y sin volverse a mostrar; nunca una URL ni un modelo. Si dices no, la sección Motores queda de solo lectura y las llaves siguen por terminal.
-2. **¿Reiniciar el segundo factor de otra persona?** Hoy nadie puede y una persona que pierde el teléfono queda fuera. *Recomiendo* que solo el superadministrador, con reconfirmación, y que quede en el registro.
-3. **¿Un administrador con el área Proyectos puede crear proyectos?** Hoy crear es solo del superadministrador. *Recomiendo sí*: es la razón de ser de ese administrador. En todo caso **no** lee el contenido de los proyectos; eso queda con quien participa en cada uno.
+1. **Motores y llaves se administran desde la web: SÍ.** El código lo impedía a propósito (tablas prohibidas al proceso web, commit del 20-oct; «A browser never supplies a URL, credential or model id»). El contrato cambia solo en esto: el navegador puede entregar **una llave para el proveedor ya registrado**, cifrada y sin volverse a mostrar; nunca una URL ni un modelo. Implica el manifiesto de privilegios versión 3 (§9.3.4).
+2. **El superadministrador reinicia el segundo factor de otra persona: SÍ**, con reconfirmación y constancia en el registro.
+3. **Un administrador con el área Proyectos crea proyectos: SÍ.** En todo caso no lee el contenido de los proyectos; eso queda con quien participa en cada uno.
 
-Dos cosas las doy por decididas y las revierto si dices lo contrario: solo el superadministrador nombra administradores, y el segundo factor sigue opcional para todos, con reconfirmación de identidad en las acciones sensibles.
+Quedan confirmadas las dos que yo daba por decididas: solo el superadministrador nombra administradores, y el segundo factor sigue opcional para todos, con reconfirmación de identidad en las acciones sensibles.
 
 ## 13. Fases
 
@@ -300,7 +305,7 @@ Cada fase termina con su PR, su auditoría de escalón 3 sobre el SHA exacto y s
 | 0 | **Poder actualizar y respaldar.** Procedimiento de actualización del par de la oficina, con una sección nueva en el runbook: construir el par desde un SHA auditado, instalarlo como release inmutable, respaldo de la base con restauración probada, parar la web, migrar, re-provisionar privilegios, sellar, arrancar y comprobar; y su reversión, incluida la de privilegios. Ensayado en un clon desechable en hall9000 (contenedores y raíz efímeros, como ya hacen las pruebas de instalación), primero con datos sintéticos. En paralelo, en otro repo (`claude-skills`), el paso propio de respaldo de `axioma_office` con restauración probada. | 2–3 días |
 | 1 | Centro de administración: layout, menú, Resumen, permisos por área, Registro, arreglo de `manage_agents`. | 3 días |
 | 2 | Personas y proyectos completos: suspender, reenviar, archivar, vertical, listados con búsqueda. | 3 días |
-| 3 | Motores, llaves, límites de agentes y correo. Depende de §12.1. | 3 días |
+| 3 | Motores, llaves, límites de agentes y correo. | 3 días |
 | 4 | Apariencia. | 1 día |
 
 Total: 12–13 días de trabajo. El orden de la 2 a la 4 se puede cambiar. La ejecución en producción la hace una sesión con la ventana de Fernando abierta, siguiendo el runbook; el volcado de producción no sale de hall9000.
