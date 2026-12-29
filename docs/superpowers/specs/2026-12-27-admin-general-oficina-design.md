@@ -3,7 +3,7 @@
 **Autora:** Ada (GLM) · **Estado:** APROBADO por Fernando el 28-dic-2026 («sí a las 3»: las tres decisiones de §12, afirmativas) · **Nada de esto está construido todavía.**
 **Encargo:** Fernando, 27-dic-2026: «crear una plataforma de administración completa de las cosas comunes de la oficina, un sistema de permisos para varios administradores».
 **Dónde se registra:** OpenProject OP 531 (administración de la Oficina) e OP 358 (retomo de la Oficina).
-**Revisión:** pasó una revisión de constructor el 27-dic; sus cinco correcciones están incorporadas.
+**Revisión:** pasó una revisión de constructor el 27-dic; sus cinco correcciones están incorporadas. El 28-dic se corrigió §9.3 (qué se puede revertir sin restaurar) y el tamaño de la fase 0 tras el reconocimiento del instalador y la migración.
 
 ---
 
@@ -259,13 +259,13 @@ Cada ruta nueva resuelve la autoridad **bajo el mismo cursor de la transacción*
 
 1. Ampliar `chk_office_admin_delegation_capability` a las seis capacidades nuevas (la forma de la tabla no cambia). Revisar si el arranque atesta esta tabla y, en tal caso, actualizar la atestación.
 2. Ampliar `chk_office_account_profile_status` con `SUSPENDED`.
-3. Ampliar los tres candados de `office_people_authority_event` (§7.3.9).
+3. Ampliar los tres candados de `office_people_authority_event` (§7.3.9). Ojo con el bloque `migrations.py:2833-2838`: hoy, si la cláusula almacenada contiene `CREATE_OFFICE_PROJECT`, el migrador la reemplaza por la lista de un solo valor; hay que reescribirlo para que no estreche la lista nueva en la corrida siguiente.
 4. **Manifiesto de privilegios del proceso web, versión 3** (aprobado, §12.1): `office_engine INSERT,UPDATE` y `office_agent_runtime_config UPDATE` salen de la lista de prohibidas y entran al manifiesto; `office_project_vertical` gana `UPDATE`. Se provisionan por la vía de root dentro del procedimiento de actualización (fase 0), porque el arranque exige la coincidencia exacta de privilegios y revisión.
 5. Índices para el registro por fecha: `(tenant_id, occurred_at)` en `office_authorization_event` y sus equivalentes en las otras fuentes. Hoy existen `(project_id, tenant_id, occurred_at)` y `(actor_user_id, occurred_at)`; ninguno sirve un filtro por oficina y fecha. `EXPLAIN` real antes de darlos por buenos.
 6. El estado archivado ya existe en el esquema: no hay cambio de datos, solo la operación (§9.4).
 7. Cada cambio sube `office_schema_revision`.
 
-Reversión de código tras migrar: segura para los puntos 1 a 3 (la versión anterior ignora las capacidades nuevas y ya deniega cualquier perfil que no esté `ACTIVE`). **No es automática para el punto 4**: el manifiesto cambia la revisión, así que volver atrás exige devolver privilegios y sello; el procedimiento de la fase 0 lo incluye y lo ensaya.
+Reversión de código tras migrar, medida en el código el 28-dic: **segura solo para los puntos 1 y 2**, porque la versión anterior no atestigua esas dos restricciones. **No lo es para el punto 3**: el código anterior compara el resumen exacto de la restricción de la tabla de recibos y el cuerpo de su disparador, así que se niega a arrancar; revertir ese cambio exige restaurar la base. **Tampoco para el punto 4**: el manifiesto cambia la revisión y no existe hoy una vía para quitar privilegios concedidos. Por eso cada actualización se ensaya antes en un clon (ida y vuelta), y el procedimiento de la fase 0 dice en cada caso si volver atrás es directo o exige restaurar.
 
 ### 9.4 Archivar y mover de vertical
 
@@ -302,13 +302,13 @@ Cada fase termina con su PR, su auditoría de escalón 3 sobre el SHA exacto y s
 
 | Fase | Qué entrega | Tamaño |
 |---|---|---|
-| 0 | **Poder actualizar y respaldar.** Procedimiento de actualización del par de la oficina, con una sección nueva en el runbook: construir el par desde un SHA auditado, instalarlo como release inmutable, respaldo de la base con restauración probada, parar la web, migrar, re-provisionar privilegios, sellar, arrancar y comprobar; y su reversión, incluida la de privilegios. Ensayado en un clon desechable en hall9000 (contenedores y raíz efímeros, como ya hacen las pruebas de instalación), primero con datos sintéticos. En paralelo, en otro repo (`claude-skills`), el paso propio de respaldo de `axioma_office` con restauración probada. | 2–3 días |
+| 0 | **Poder actualizar y respaldar.** Procedimiento de actualización del par de la oficina, con una sección nueva en el runbook: construir el par desde un SHA auditado, instalarlo como release inmutable, respaldo de la base con restauración probada, parar la web, migrar, re-provisionar privilegios, sellar, arrancar y comprobar; y su reversión, incluida la de privilegios. Ensayado en un clon desechable en hall9000 (contenedores y raíz efímeros, como ya hacen las pruebas de instalación), primero con datos sintéticos. En paralelo, en otro repo (`claude-skills`), el paso propio de respaldo de `axioma_office` con restauración probada. | 4–6 días |
 | 1 | Centro de administración: layout, menú, Resumen, permisos por área, Registro, arreglo de `manage_agents`. | 3 días |
 | 2 | Personas y proyectos completos: suspender, reenviar, archivar, vertical, listados con búsqueda. | 3 días |
 | 3 | Motores, llaves, límites de agentes y correo. | 3 días |
 | 4 | Apariencia. | 1 día |
 
-Total: 12–13 días de trabajo. El orden de la 2 a la 4 se puede cambiar. La ejecución en producción la hace una sesión con la ventana de Fernando abierta, siguiendo el runbook; el volcado de producción no sale de hall9000.
+Total: 14–16 días de trabajo (la fase 0 pasó de 2–3 a 4–6 días tras medir el instalador, la migración y el respaldo el 28-dic). El orden de la 2 a la 4 se puede cambiar. La ejecución en producción la hace una sesión con la ventana de Fernando abierta, siguiendo el runbook; el volcado de producción no sale de hall9000.
 
 ## 14. Riesgos
 
