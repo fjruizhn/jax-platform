@@ -932,15 +932,29 @@ def test_a_runtime_env_without_an_assignment_with_a_repeated_key_or_with_a_key_t
 
 
 @requires_sudo
-def test_the_receipt_line_names_the_oldest_receipt_of_the_revision(box):
+def test_the_receipt_line_names_the_newest_receipt_of_the_revision(box):
+    # M1 of the tier-3 audit of 29-dic.  A second attempt of the same revision after a rollback
+    # takes its own dump, the real state of that moment; the line used to name the dump of the
+    # first attempt, older than what was written while the previous release served again.
+    # Every fresh activation takes its dump before touching the database and a resume never
+    # repeats it: the newest receipt of the revision is always the one of the activation being
+    # run.  The receipt of another revision is dated after any run of this test, so a choice by
+    # date alone, without the revision, would name it.
     pre_upgrade = box.root / "respaldo-oficina" / "pre-upgrade"
-    oldest = pre_upgrade / "20260101T000000Z-bbbbbbbb"
-    (oldest / "receipt.json").parent.mkdir(parents=True)
-    (oldest / "receipt.json").write_text("{}\n", encoding="utf-8")
+    planted = [pre_upgrade / name for name in ("20260101T000000Z-bbbbbbbb", "20260102T000000Z-bbbbbbbb",
+                                                 "29991231T235959Z-cccccccc")]
+    for directory in planted:
+        (directory / "receipt.json").parent.mkdir(parents=True)
+        (directory / "receipt.json").write_text("{}\n", encoding="utf-8")
     result = box.activate()
     assert result.returncode == 0, result.stderr
-    assert len(list(pre_upgrade.glob("*-bbbbbbbb"))) == 2
-    assert result.stdout.splitlines()[1:] == [f"Office pre-upgrade backup receipt: {oldest.resolve()}/receipt.json"]
+    calls = box.calls()
+    taken = Path(calls[_position(calls, "axioma-office-db-backup", "--output-dir")][2]) / "receipt.json"
+    assert re.fullmatch(r"20\d{6}T\d{6}Z-b{8}", taken.parent.name)
+    # Of this revision: the two planted ones and the one this activation took, which is the newest.
+    assert [path.name for path in sorted(pre_upgrade.glob("*-bbbbbbbb"))] == [directory.name for directory in planted[:2]] + [taken.parent.name]
+    assert (planted[2] / "receipt.json").exists()
+    assert result.stdout.splitlines()[1:] == [f"Office pre-upgrade backup receipt: {taken}"]
 
 
 @requires_sudo

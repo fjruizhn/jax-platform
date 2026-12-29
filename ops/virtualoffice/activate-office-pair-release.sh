@@ -364,15 +364,18 @@ refit_timer() {  # $1 = revision whose delivery units and files must be the inst
     fi
   fi
 }
-receipt_of_revision() {  # oldest pre-upgrade receipt of this revision, if any
-  # Directory names start with their UTC time, so glob order is chronological.  The
-  # oldest is the dump taken before this revision first touched the database; after
-  # a rollback and a new attempt a newer one may be of the already migrated base.
-  local receipt oldest=
+receipt_of_revision() {  # newest pre-upgrade receipt of this revision, if any
+  # Directory names start with their UTC time, so glob order is chronological.  Every
+  # fresh activation takes its own dump before this revision touches the database, and
+  # a resume never repeats it, so the newest receipt of a revision is always the one of
+  # the activation being run.  Right before it the previous release was serving on
+  # exactly that base.  After a rollback and a new attempt an older receipt is a base
+  # that lost everything written in between: never the one to return to.
+  local receipt newest=
   for receipt in "$BACKUP_ROOT"/pre-upgrade/*-"${REVISION:0:8}"/receipt.json; do
-    if [[ -z $oldest && -f $receipt ]]; then oldest=$receipt; fi
+    if [[ -f $receipt ]]; then newest=$receipt; fi
   done
-  [[ -z $oldest ]] || printf '%s\n' "$oldest"
+  [[ -z $newest ]] || printf '%s\n' "$newest"
   return 0
 }
 
