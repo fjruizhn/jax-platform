@@ -1133,7 +1133,7 @@ def test_a_runtime_lock_that_is_not_safe_once_everything_is_stopped_refuses_with
     refused = box.activate(timer_active=False)
     assert refused.returncode == 1
     assert refused.stderr.splitlines()[-3:] == [
-        "unsafe runtime lock: a regular file of root:root with mode 644 is required",
+        "unsafe runtime lock: root:root with mode 644 and not a symlink is required",
         "RECOVERY_REQUIRED: Office migration may have modified the database; rerun the same command to resume or pass --rollback",
         "the Office services are stopped; rerun this command or pass --rollback",
     ]
@@ -1165,7 +1165,7 @@ def test_a_resume_whose_selection_names_the_previous_release_is_refused_before_s
     assert resumed.stderr.splitlines()[-2:] == [
         f"the selection names {box.releases['a'].path.resolve()} and not the release the journal says was published: "
         f"{(box.root / 'releases' / box.releases['b'].path.name).resolve()}",
-        "the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback",
+        RESUME_LINE,
     ]
     # Nothing was stopped, upgraded or started; the journal stays where the rollback needs it.
     assert box.calls() == [] and box.journal()["state"] == "DDL_STARTED"
@@ -1186,8 +1186,123 @@ def test_a_resume_whose_selection_is_invalid_is_refused_before_stopping_anything
     assert resumed.returncode == 1
     assert resumed.stderr.splitlines()[-2:] == [
         "Office pair selection is invalid",
-        "the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback",
+        RESUME_LINE,
     ]
     assert box.calls() == [] and box.journal()["state"] == "DDL_STARTED"
     box.reset_calls()
     _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+# Item 10 of the final wave: every refusal of a resume names the way back, and a lock that
+# cannot be opened follows the protocol like one that cannot be taken.
+
+# The one line of every refused resume: the activation that was interrupted had already
+# stopped the Office, and the same command refuses again the same way.
+RESUME_LINE = ("the Office services were stopped by the activation that was interrupted and its journal remains; "
+               "this command refuses again the same way, so the way back is the same command with --rollback")
+ANOTHER_DIGEST = "the journal was started with another predecessor digest: pass the manifest digest of the release that was active before it"
+REFUSING_ATTESTOR = "#!/usr/bin/python3\nimport sys\nsys.stderr.write('pair artifact readiness: simulated refusal\\n')\nsys.exit(1)\n"
+
+
+def _root(*command: str) -> None:
+    """Run one command as root against the disposable tree; anything else is refused by name."""
+    done = subprocess.run(["sudo", "-n", *command], capture_output=True, text=True, check=False)
+    assert done.returncode == 0, done.stderr
+
+
+@requires_sudo
+def test_a_resume_whose_reviewed_release_changed_its_digest_is_refused_before_stopping_anything_and_names_the_way_back(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    manifest = box.releases["b"].path / "pair-manifest.json"
+    manifest.write_text(manifest.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    box.reset_calls()
+    resumed = box.activate(timer_active=False)
+    assert resumed.returncode == 1
+    assert resumed.stderr.splitlines()[-2:] == ["unexpected manifest digest", RESUME_LINE]
+    assert box.calls() == [] and box.journal()["state"] == "DDL_STARTED"
+    assert box.selection()["jax_platform_revision"] == "b" * 40
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_a_resume_whose_release_the_attester_refuses_is_refused_before_stopping_anything_and_names_the_way_back(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    _script(box.root / "libexec" / "pair_artifact_readiness.py", REFUSING_ATTESTOR)
+    box.reset_calls()
+    resumed = box.activate(timer_active=False)
+    assert resumed.returncode == 1
+    # The attester's own line passes unfiltered; the line of the resume comes after it.
+    assert resumed.stderr.splitlines()[-2:] == ["pair artifact readiness: simulated refusal", RESUME_LINE]
+    assert box.calls() == [] and box.journal()["state"] == "DDL_STARTED"
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_a_resume_with_another_predecessor_digest_is_refused_before_stopping_anything_and_names_the_way_back_once_the_migration_may_have_started(box):
+    # The command line repeats the digest of the release that was active before; another one
+    # refuses the run.  Before the durable mark nothing ran the new migration: the cause alone
+    # says which digest to pass.
+    assert box.activate(JAX_OFFICE_PAIR_TEST_KILL_AT="after_publish").returncode != 0
+    assert box.journal()["state"] == "PRE_DDL"
+    box.reset_calls()
+    refused = box.activate(extra=["--previous-manifest-sha256", "f" * 64], timer_active=False)
+    assert refused.returncode == 1 and refused.stderr.splitlines()[-1] == ANOTHER_DIGEST
+    assert box.calls() == [] and box.journal()["state"] == "PRE_DDL"
+    # The right digest resumes that activation up to its migration, which fails as before.
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1", timer_active=False).returncode == 1
+    assert box.journal()["state"] == "DDL_STARTED"
+    box.reset_calls()
+    refused = box.activate(extra=["--previous-manifest-sha256", "f" * 64], timer_active=False)
+    assert refused.returncode == 1
+    assert refused.stderr.splitlines()[-2:] == [ANOTHER_DIGEST, RESUME_LINE]
+    assert box.calls() == [] and box.journal()["state"] == "DDL_STARTED"
+    # The way back the line names: the rollback, with the digest the journal was started with.
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_an_activation_lock_that_cannot_be_opened_refuses_with_the_protocol_of_a_run_that_stopped_nothing(box):
+    # A directory of root with the right mode passes the owner and mode check and cannot be
+    # opened for writing, like a lock on a read-only pair root: the shell's exec would die there.
+    lock = box.root / ".activation.lock"
+    _root("install", "-d", "-o", "root", "-g", "root", "-m", "0644", str(lock))
+    try:
+        refused = box.activate()
+    finally:
+        _root("rmdir", str(lock))
+    assert refused.returncode == 1
+    assert refused.stderr.splitlines()[-2:] == [
+        "activation lock could not be opened for writing",
+        "nothing was stopped by this run; rerun this command once the lock can be taken",
+    ]
+    assert box.calls() == [] and not box.journal_exists()
+    assert box.selection()["jax_platform_revision"] == "a" * 40
+    # With the lock path back to what the script creates, the same command activates.
+    assert box.activate().returncode == 0
+
+
+@requires_sudo
+def test_a_runtime_lock_that_cannot_be_opened_once_everything_is_stopped_refuses_with_the_recovery_protocol(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    lock = box.root / ".runtime.lock"
+    _root("rm", "-f", str(lock))
+    _root("install", "-d", "-o", "root", "-g", "root", "-m", "0644", str(lock))
+    box.reset_calls()
+    try:
+        refused = box.activate(timer_active=False)
+    finally:
+        _root("rmdir", str(lock))
+    assert refused.returncode == 1
+    assert refused.stderr.splitlines()[-3:] == [
+        "runtime lock could not be opened for writing",
+        "RECOVERY_REQUIRED: Office migration may have modified the database; rerun the same command to resume or pass --rollback",
+        "the Office services are stopped; rerun this command or pass --rollback",
+    ]
+    assert _verbs(box)[-1] == "reset-failed axioma-office-migrate.service" and box.journal()["state"] == "DDL_STARTED"
+    assert not any(call[0].endswith("axioma-office-base-install") for call in box.calls())
+    # The way back the lines name: with the lock path repaired, the same command resumes.
+    box.reset_calls()
+    assert box.activate(timer_active=False).returncode == 0 and not box.journal_exists()

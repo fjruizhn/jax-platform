@@ -28,7 +28,7 @@ TIMER_UNIT=axioma-office-delivery.timer
 DELIVERY_UNIT=axioma-office-delivery.service
 RECOVERY_LINE='RECOVERY_REQUIRED: Office migration may have modified the database; rerun the same command to resume or pass --rollback'
 RESTORE_LINE='RESTORE_REQUIRED: the previous release cannot run on the migrated schema or privileges; restore the pre-upgrade dump (runbook section 5)'
-RESUME_MISMATCH_LINE='the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback'
+RESUME_LINE='the Office services were stopped by the activation that was interrupted and its journal remains; this command refuses again the same way, so the way back is the same command with --rollback'
 TIMER_WARNING='WARNING: delivery timer left disabled; rerun enable-office-delivery-timer.sh after fixing its preflight'
 LOCK_WAIT=30
 STAGE_DIR=
@@ -230,7 +230,12 @@ trap 'exit 1' HUP INT TERM
 # this activation is at DDL_STARTED, and the way back, which is a rollback only while
 # a journal exists.  Before it FAIL is nothing_stopped_fail, which only the locks use:
 # a run that stopped nothing must not speak of stopped services.
+# A resume is the exception: its journal is at DDL_STARTED because the activation that was
+# interrupted had already stopped the Office, so every refusal of a resume before the stop
+# gate ends with RESUME_LINE instead, which names the way back.  The recovery line would
+# send the operator to rerun a command that refuses again the same way.
 recovery_required() { echo "$1" >&2; echo "$RECOVERY_LINE" >&2; exit 1; }
+resume_refused() { echo "$RESUME_LINE" >&2; exit 1; }
 nothing_stopped_fail() {
   echo "$1" >&2
   echo 'nothing was stopped by this run; rerun this command once the lock can be taken' >&2
@@ -629,7 +634,11 @@ take_file_lock() {  # $1 path, $2 mode, $3 fd, $4 the word "exclusive", $5 descr
   # that is not taken leaves the Office stopped: exiting here by itself printed one line
   # and neither the recovery line nor the way back.
   if [[ ! -e $1 && ! -L $1 ]]; then /usr/bin/install -o root -g root -m "$2" /dev/null "$1" || "$FAIL" "$5 lock could not be created"; fi
-  [[ ! -L $1 && $(stat -c '%U:%G:%a' "$1") == "root:root:$2" ]] || "$FAIL" "unsafe $5 lock: a regular file of root:root with mode $2 is required"
+  [[ ! -L $1 && $(stat -c '%U:%G:%a' "$1") == "root:root:$2" ]] || "$FAIL" "unsafe $5 lock: root:root with mode $2 and not a symlink is required"
+  # The descriptor is opened first where a failure cannot end this script: an exec whose
+  # redirection fails (a read-only pair root) leaves a non-interactive shell with one line
+  # of its own.  The shell keeps naming the system error; the protocol adds the rest.
+  { : >> "$1"; } || "$FAIL" "$5 lock could not be opened for writing"
   eval "exec $3>>\"\$1\""
   /usr/bin/flock -x -w "$LOCK_WAIT" "$3" || "$FAIL" "$5 lock timeout: $6 holds it"
 }
@@ -662,7 +671,14 @@ case $journal_state in
       echo 'an activation of another release was interrupted before its migration; rerun that release or pass --rollback with it' >&2
     fi
     exit 1 ;;
-  PRE_DDL|DDL_STARTED) journal_predecessor_is ;;
+  PRE_DDL|DDL_STARTED)
+    # The line of the resume follows the cause only when the new migration may have run and
+    # this command is not the rollback itself; at PRE_DDL, and for a rollback, the cause of
+    # the digest is the whole message.
+    journal_predecessor_is || {
+      [[ $journal_state == DDL_STARTED && $rollback == 0 ]] || exit 1
+      resume_refused
+    } ;;
 esac
 if [[ $rollback == 1 && -z $journal_state ]]; then
   echo 'nothing to roll back'
@@ -679,18 +695,13 @@ if [[ $rollback == 0 && $journal_state == DDL_STARTED ]]; then
   # neither the tree of the release it abandons nor its selection.
   resume_target=$(/usr/bin/realpath -e -- "$TARGET") || {
     echo "the release the journal names is not in place: $TARGET" >&2
-    echo "$RESUME_MISMATCH_LINE" >&2
-    exit 1
+    resume_refused
   }
-  if ! resume_line=$(current_pair); then
-    echo "$RESUME_MISMATCH_LINE" >&2
-    exit 1
-  fi
+  if ! resume_line=$(current_pair); then resume_refused; fi
   read -r resume_selected _ resume_digest <<<"$resume_line"
   if [[ $resume_selected != "$resume_target" || $resume_digest != "$EXPECTED" ]]; then
     echo "the selection names $resume_selected and not the release the journal says was published: $resume_target" >&2
-    echo "$RESUME_MISMATCH_LINE" >&2
-    exit 1
+    resume_refused
   fi
 fi
 
@@ -698,14 +709,20 @@ fi
 # does not come here: its journal already fixes the installed destination and its
 # digest, the command line had to repeat both in step 3, and an attestation that
 # fails for the release being abandoned must not hold the rollback back.
+release_refused() {  # $1 cause; empty when the attester's own stderr has said it
+  [[ -z ${1-} ]] || echo "$1" >&2
+  # A fresh activation has stopped nothing; a resume finds the Office already stopped.
+  [[ $resume == 1 ]] || exit 1
+  resume_refused
+}
 if [[ $rollback == 0 ]]; then
-  releases_real=$(/usr/bin/realpath -e -- "$SOURCE_ROOT") || { echo 'release root unavailable' >&2; exit 1; }
-  [[ ! -L $RELEASE ]] || { echo 'unsafe release' >&2; exit 1; }
-  release_real=$(/usr/bin/realpath -e -- "$RELEASE") || { echo 'unsafe release' >&2; exit 1; }
-  [[ $release_real == "$releases_real/"* && $release_real != "$releases_real" && -d $release_real ]] || { echo 'unsafe release' >&2; exit 1; }
+  releases_real=$(/usr/bin/realpath -e -- "$SOURCE_ROOT") || release_refused 'release root unavailable'
+  [[ ! -L $RELEASE ]] || release_refused 'unsafe release'
+  release_real=$(/usr/bin/realpath -e -- "$RELEASE") || release_refused 'unsafe release'
+  [[ $release_real == "$releases_real/"* && $release_real != "$releases_real" && -d $release_real ]] || release_refused 'unsafe release'
   RELEASE=$release_real
-  [[ $(manifest_digest "$RELEASE") == "$EXPECTED" ]] || { echo 'unexpected manifest digest' >&2; exit 1; }
-  "$PY" -Es "$HELPER" "$RELEASE" "$REVISION" "$JAX" || exit 1
+  [[ $(manifest_digest "$RELEASE") == "$EXPECTED" ]] || release_refused 'unexpected manifest digest'
+  "$PY" -Es "$HELPER" "$RELEASE" "$REVISION" "$JAX" || release_refused
 fi
 
 # 5. Fresh activation: everything that can refuse runs before anything is stopped.

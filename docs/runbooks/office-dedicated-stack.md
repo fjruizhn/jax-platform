@@ -516,15 +516,22 @@ release que el diario nombra como destino, y ese es el nuevo: un reinicio o un
 arranque a mano correría su migrador y su API, que es la reanudación.
 Se reanuda con el mismo comando, que sigue desde los auxiliares sin publicar
 otra vez, o se rueda atrás con `--rollback`. En ninguno de los dos casos se
-toca el diario a mano. Si una vuelta atrás ya repuso la selección del release
-anterior y falló después, su diario sigue ahí y la reanudación hacia delante no
-tiene nada publicado que continuar: el comando sin `--rollback` se niega antes de
-detener nada, nombra la selección que encuentra y responde
-`the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback`.
+toca el diario a mano. Una reanudación que se niega antes de detener nada
+imprime su causa y, en vez de la línea `RECOVERY_REQUIRED`, esta otra:
+`the Office services were stopped by the activation that was interrupted and its journal remains; this command refuses again the same way, so the way back is the same command with --rollback`.
+La activación interrumpida ya había detenido la Oficina y la misma orden se
+niega otra vez igual. La causa es una de tres: la selección no nombra el
+release del diario (una vuelta atrás la repuso al release anterior y falló
+después), el release revisado ya no tiene el resumen de la orden o el atestador
+lo rechaza, o el `--previous-manifest-sha256` de la orden no es el del release
+que estaba activo antes. Con el diario aún en `PRE_DDL` y otro digest en la
+orden, la negativa imprime solo su causa, que ya dice qué digest pasar: nada
+corrió la migración nueva.
 Un cerrojo que no se toma después de la parada (el de runtime, cuando un
-proceso que el lanzador arrancó sigue vivo y lo sujeta) sale con la causa, la
-línea `RECOVERY_REQUIRED` y la de los servicios detenidos, como toda falla desde
-la parada.
+proceso que el lanzador arrancó sigue vivo y lo sujeta) o que no admite abrirse
+sale con la causa, la línea `RECOVERY_REQUIRED` y la de los servicios
+detenidos, como toda falla desde la parada; antes de la parada sale con
+`nothing was stopped by this run`.
 
 **El callejón sin diario** (`after_recover_fail`). Solo llega en una vuelta
 atrás de una activación interrumpida antes de que arrancara la migración nueva

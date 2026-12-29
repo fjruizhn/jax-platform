@@ -121,8 +121,10 @@ def test_upgrade_runbook_names_only_flags_the_activator_accepts_and_only_lines_i
     for line in ("RECOVERY_REQUIRED", "RESTORE_REQUIRED", "Office pair activated", "Office pair rolled back to",
                  "a rollback was interrupted; rerun with --rollback", "the Office services are stopped",
                  "WARNING: delivery timer left disabled", "finish by hand from the runbook",
-                 # Final review wave: the line of a resume refused because a rollback set the selection back.
-                 "the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback"):
+                 # Final review wave: the one line of every refused resume, with or without a rollback before it.
+                 "the Office services were stopped by the activation that was interrupted and its journal remains; "
+                 "this command refuses again the same way, so the way back is the same command with --rollback",
+                 "nothing was stopped by this run"):
         assert line in section, line
         assert line in script, line
     refused = "installed Office database files differ from the target release; the database phase is required first"
