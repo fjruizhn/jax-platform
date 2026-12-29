@@ -516,7 +516,15 @@ release que el diario nombra como destino, y ese es el nuevo: un reinicio o un
 arranque a mano correría su migrador y su API, que es la reanudación.
 Se reanuda con el mismo comando, que sigue desde los auxiliares sin publicar
 otra vez, o se rueda atrás con `--rollback`. En ninguno de los dos casos se
-toca el diario a mano.
+toca el diario a mano. Si una vuelta atrás ya repuso la selección del release
+anterior y falló después, su diario sigue ahí y la reanudación hacia delante no
+tiene nada publicado que continuar: el comando sin `--rollback` se niega antes de
+detener nada, nombra la selección que encuentra y responde
+`the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback`.
+Un cerrojo que no se toma después de la parada (el de runtime, cuando un
+proceso que el lanzador arrancó sigue vivo y lo sujeta) sale con la causa, la
+línea `RECOVERY_REQUIRED` y la de los servicios detenidos, como toda falla desde
+la parada.
 
 **El callejón sin diario** (`after_recover_fail`). Solo llega en una vuelta
 atrás de una activación interrumpida antes de que arrancara la migración nueva

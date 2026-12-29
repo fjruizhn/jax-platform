@@ -120,7 +120,9 @@ def test_upgrade_runbook_names_only_flags_the_activator_accepts_and_only_lines_i
     assert "--kill-at" not in section and "--root" not in section
     for line in ("RECOVERY_REQUIRED", "RESTORE_REQUIRED", "Office pair activated", "Office pair rolled back to",
                  "a rollback was interrupted; rerun with --rollback", "the Office services are stopped",
-                 "WARNING: delivery timer left disabled", "finish by hand from the runbook"):
+                 "WARNING: delivery timer left disabled", "finish by hand from the runbook",
+                 # Final review wave: the line of a resume refused because a rollback set the selection back.
+                 "the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback"):
         assert line in section, line
         assert line in script, line
     refused = "installed Office database files differ from the target release; the database phase is required first"

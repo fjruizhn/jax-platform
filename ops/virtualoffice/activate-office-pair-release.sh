@@ -28,12 +28,14 @@ TIMER_UNIT=axioma-office-delivery.timer
 DELIVERY_UNIT=axioma-office-delivery.service
 RECOVERY_LINE='RECOVERY_REQUIRED: Office migration may have modified the database; rerun the same command to resume or pass --rollback'
 RESTORE_LINE='RESTORE_REQUIRED: the previous release cannot run on the migrated schema or privileges; restore the pre-upgrade dump (runbook section 5)'
+RESUME_MISMATCH_LINE='the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback'
 TIMER_WARNING='WARNING: delivery timer left disabled; rerun enable-office-delivery-timer.sh after fixing its preflight'
 LOCK_WAIT=30
 STAGE_DIR=
 # The failure protocol in force (a function name) and the state the journal had when
-# this run found it; both are set again as the run goes on.
-FAIL=services_down_fail
+# this run found it; both are set again as the run goes on.  Until the stop gate a
+# failure has stopped nothing; from it on, a failure leaves the Office stopped.
+FAIL=nothing_stopped_fail
 journal_state=
 
 usage() {
@@ -226,8 +228,14 @@ trap 'exit 1' HUP INT TERM
 # recovery line when a journal at DDL_STARTED exists.  From the stop gate on FAIL names
 # the function that reports a failure: the cause, the recovery line if the journal of
 # this activation is at DDL_STARTED, and the way back, which is a rollback only while
-# a journal exists.
+# a journal exists.  Before it FAIL is nothing_stopped_fail, which only the locks use:
+# a run that stopped nothing must not speak of stopped services.
 recovery_required() { echo "$1" >&2; echo "$RECOVERY_LINE" >&2; exit 1; }
+nothing_stopped_fail() {
+  echo "$1" >&2
+  echo 'nothing was stopped by this run; rerun this command once the lock can be taken' >&2
+  exit 1
+}
 services_down_fail() {
   echo "$1" >&2
   [[ $journal_state != DDL_STARTED ]] || echo "$RECOVERY_LINE" >&2
@@ -613,16 +621,20 @@ PY
 }
 
 # 2. One activation at a time per pair root: the lock is exclusive, like the classic's.
-take_file_lock() {  # $1 path, $2 mode, $3 fd, $4 the word "exclusive", $5 description
+take_file_lock() {  # $1 path, $2 mode, $3 fd, $4 the word "exclusive", $5 description, $6 who else holds it
   # Both locks are exclusive, like the classic's.  The word is written at every call:
   # this script has no shared lock, and none can slip in unnoticed.
   [[ $4 == exclusive ]] || { echo 'internal error: only an exclusive lock is taken' >&2; exit 1; }
-  if [[ ! -e $1 && ! -L $1 ]]; then /usr/bin/install -o root -g root -m "$2" /dev/null "$1"; fi
-  [[ ! -L $1 && $(stat -c '%U:%G:%a' "$1") == "root:root:$2" ]] || { echo "unsafe $5 lock" >&2; exit 1; }
+  # Every refusal reports through the protocol in force.  Taken after the stop, a lock
+  # that is not taken leaves the Office stopped: exiting here by itself printed one line
+  # and neither the recovery line nor the way back.
+  if [[ ! -e $1 && ! -L $1 ]]; then /usr/bin/install -o root -g root -m "$2" /dev/null "$1" || "$FAIL" "$5 lock could not be created"; fi
+  [[ ! -L $1 && $(stat -c '%U:%G:%a' "$1") == "root:root:$2" ]] || "$FAIL" "unsafe $5 lock: a regular file of root:root with mode $2 is required"
   eval "exec $3>>\"\$1\""
-  /usr/bin/flock -x -w "$LOCK_WAIT" "$3" || { echo "$5 lock timeout" >&2; exit 1; }
+  /usr/bin/flock -x -w "$LOCK_WAIT" "$3" || "$FAIL" "$5 lock timeout: $6 holds it"
 }
-take_file_lock "$ROOT/.activation.lock" 644 9 exclusive activation
+# Only this script takes the activation lock: whoever holds it is a run that is still going.
+take_file_lock "$ROOT/.activation.lock" 644 9 exclusive activation 'another activation of this pair'
 
 # 3. The journal decides whether this is a fresh activation, a resume or a rollback.
 # A rollback that died inside one of its windows left the journal under the rollback
@@ -657,7 +669,30 @@ if [[ $rollback == 1 && -z $journal_state ]]; then
   exit 0
 fi
 resume=0
-if [[ $rollback == 0 && $journal_state == DDL_STARTED ]]; then resume=1; fi
+if [[ $rollback == 0 && $journal_state == DDL_STARTED ]]; then
+  resume=1
+  # A resume never publishes again (step 8): the selection was published before the
+  # migration started, and the only thing that sets it back is the rollback's
+  # restore-previous.  With another pair selected, going on stopped the Office and
+  # upgraded the helpers, to then start a release the launcher refuses while the journal
+  # names another.  Refused here, before anything is stopped.  The rollback needs
+  # neither the tree of the release it abandons nor its selection.
+  resume_target=$(/usr/bin/realpath -e -- "$TARGET") || {
+    echo "the release the journal names is not in place: $TARGET" >&2
+    echo "$RESUME_MISMATCH_LINE" >&2
+    exit 1
+  }
+  if ! resume_line=$(current_pair); then
+    echo "$RESUME_MISMATCH_LINE" >&2
+    exit 1
+  fi
+  read -r resume_selected _ resume_digest <<<"$resume_line"
+  if [[ $resume_selected != "$resume_target" || $resume_digest != "$EXPECTED" ]]; then
+    echo "the selection names $resume_selected and not the release the journal says was published: $resume_target" >&2
+    echo "$RESUME_MISMATCH_LINE" >&2
+    exit 1
+  fi
+fi
 
 # 4. The reviewed release, still exactly as digested on the command line.  A rollback
 # does not come here: its journal already fixes the installed destination and its
@@ -700,7 +735,9 @@ if [[ $rollback == 0 && -z $journal_state ]]; then
 fi
 
 # 6. The mail timer first: its service requires the migrator, so leaving it
-# active would start a migration in the middle of this window.
+# active would start a migration in the middle of this window.  From here on a
+# failure leaves the Office stopped until a rerun or a rollback.
+FAIL=services_down_fail
 timer_was_active=0
 unit_property ActiveState "$TIMER_UNIT"
 before=$property_value
@@ -727,8 +764,9 @@ for unit in "$BACKEND_UNIT" "$MIGRATE_UNIT"; do
 done
 
 # 7. With everything stopped the runtime lock is exclusive: no launcher of the
-# previous release can start while the selection is being repaired.
-take_file_lock "$ROOT/.runtime.lock" 644 8 exclusive runtime
+# previous release can start while the selection is being repaired.  The launcher
+# lends every process it starts a shared hold for as long as that process lives.
+take_file_lock "$ROOT/.runtime.lock" 644 8 exclusive runtime 'a process started by the launcher of a release of this pair'
 if [[ $journal_state == PRE_DDL ]]; then
   transaction recover "$ROOT" "$SELECTION" "$JOURNAL" "$TARGET" "$EXPECTED" || "$FAIL" 'the interrupted activation could not be recovered'
   current_line=$(current_pair) || "$FAIL" 'the recovered Office pair selection is invalid'

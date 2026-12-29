@@ -836,7 +836,13 @@ def test_a_second_activation_gives_up_on_the_exclusive_activation_lock_before_st
     finally:
         box.calls_log = shared_log
         _, holder_error = holder.communicate(timeout=60)
-    assert refused.returncode == 1 and "activation lock timeout" in refused.stderr
+    assert refused.returncode == 1 and "activation lock timeout: another activation of this pair holds it" in refused.stderr
+    # Before the stop gate the refusal does not speak of stopped services: this run stopped none,
+    # and the run that holds the lock owns the state of the Office until it ends.
+    assert refused.stderr.splitlines()[-2:] == [
+        "activation lock timeout: another activation of this pair holds it",
+        "nothing was stopped by this run; rerun this command once the lock can be taken",
+    ]
     assert not own_log.exists()
     # The lock dies with its holder: the first activation ran to its end.
     assert holder.returncode == 0, holder_error
@@ -1069,3 +1075,119 @@ def test_rollback_without_the_wheelhouse_flag_is_accepted_and_reads_no_wheelhous
     result = box.activate(skip_workers=False, extra=["--rollback"], timer_active=False)
     _assert_rollback_completed(box, result)
     _assert_rollback_ran_no_worker_installer(box)
+
+
+# Final review wave, T4-1 and T4-2: the two refusals that came without a protocol or came too late.
+# take_file_lock used to exit by itself, so a runtime lock not taken after the stop printed one
+# line and no recovery line; and a resume whose selection a rollback had set back went on to stop,
+# upgrade and start, because step 8 never publishes again.
+
+
+@requires_sudo
+def test_a_runtime_lock_held_by_another_process_once_everything_is_stopped_refuses_with_the_recovery_protocol(box):
+    # The launcher of every release lends each process it starts a shared hold on the runtime
+    # lock for as long as that process lives: one that outlives the stop of its unit holds it here.
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    lock = box.root / ".runtime.lock"
+    assert lock.exists()
+    held, release = box.work / "runtime-lock-held", box.work / "runtime-lock-release"
+    holder = subprocess.Popen(["sudo", "-n", "flock", "-s", str(lock), "/bin/bash", "-c",
+                               f'touch "{held}"; while [[ ! -e "{release}" ]]; do sleep 0.05; done'],
+                              stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 20
+        while not held.exists():
+            assert holder.poll() is None and time.monotonic() < deadline, "the holder never took the runtime lock"
+            time.sleep(0.05)
+        box.reset_calls()
+        refused = box.activate(JAX_OFFICE_PAIR_TEST_LOCK_SECONDS="1", timer_active=False)
+    finally:
+        release.touch()
+        _, holder_error = holder.communicate(timeout=30)
+    assert holder.returncode == 0, holder_error
+    # The stop of this run came first; the refusal is the second lock's: cause, recovery line, way back.
+    assert refused.returncode == 1
+    assert refused.stderr.splitlines()[-3:] == [
+        "runtime lock timeout: a process started by the launcher of a release of this pair holds it",
+        "RECOVERY_REQUIRED: Office migration may have modified the database; rerun the same command to resume or pass --rollback",
+        "the Office services are stopped; rerun this command or pass --rollback",
+    ]
+    assert _verbs(box)[-1] == "reset-failed axioma-office-migrate.service"
+    assert not any(call[0].endswith("axioma-office-base-install") for call in box.calls())
+    assert not box.started("axioma-office-migrate.service") and not box.started("axioma-office-backend.service")
+    assert box.journal()["state"] == "DDL_STARTED" and box.selection()["jax_platform_revision"] == "b" * 40
+    # The way back the lines name: with the holder gone, the same command resumes.
+    box.reset_calls()
+    resumed = box.activate(timer_active=False)
+    assert resumed.returncode == 0, resumed.stderr
+    assert not box.journal_exists() and box.selection()["jax_platform_revision"] == "b" * 40
+
+
+@requires_sudo
+def test_a_runtime_lock_that_is_not_safe_once_everything_is_stopped_refuses_with_the_recovery_protocol(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    # The lock is root's: only root can make it unsafe, as a wrong mode left behind would.
+    changed = subprocess.run(["sudo", "-n", "chmod", "0600", str(box.root / ".runtime.lock")], capture_output=True, text=True, check=False)
+    assert changed.returncode == 0, changed.stderr
+    box.reset_calls()
+    refused = box.activate(timer_active=False)
+    assert refused.returncode == 1
+    assert refused.stderr.splitlines()[-3:] == [
+        "unsafe runtime lock: a regular file of root:root with mode 644 is required",
+        "RECOVERY_REQUIRED: Office migration may have modified the database; rerun the same command to resume or pass --rollback",
+        "the Office services are stopped; rerun this command or pass --rollback",
+    ]
+    assert _verbs(box)[-1] == "reset-failed axioma-office-migrate.service" and box.journal()["state"] == "DDL_STARTED"
+    assert not any(call[0].endswith("axioma-office-base-install") for call in box.calls())
+    repaired = subprocess.run(["sudo", "-n", "chmod", "0644", str(box.root / ".runtime.lock")], capture_output=True, text=True, check=False)
+    assert repaired.returncode == 0, repaired.stderr
+    box.reset_calls()
+    assert box.activate(timer_active=False).returncode == 0 and not box.journal_exists()
+
+
+def _activation_whose_rollback_set_the_previous_selection_back(box: Box) -> None:
+    """DDL_STARTED journal in place, previous release selected again: a rollback failed after
+    restoring the selection and printed RESTORE_REQUIRED (its first window)."""
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    refused = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1", timer_active=False)
+    assert refused.returncode == 1 and "RESTORE_REQUIRED" in refused.stderr
+    assert box.selection()["jax_platform_revision"] == "a" * 40 and box.journal()["state"] == "DDL_STARTED"
+    assert os.readlink(box.root / "current") == f"releases/{box.releases['a'].path.name}"
+
+
+@requires_sudo
+def test_a_resume_whose_selection_names_the_previous_release_is_refused_before_stopping_anything(box):
+    # The operator reruns the forward command after a rollback printed RESTORE_REQUIRED.
+    _activation_whose_rollback_set_the_previous_selection_back(box)
+    box.reset_calls()
+    resumed = box.activate(timer_active=False)
+    assert resumed.returncode == 1
+    assert resumed.stderr.splitlines()[-2:] == [
+        f"the selection names {box.releases['a'].path.resolve()} and not the release the journal says was published: "
+        f"{(box.root / 'releases' / box.releases['b'].path.name).resolve()}",
+        "the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback",
+    ]
+    # Nothing was stopped, upgraded or started; the journal stays where the rollback needs it.
+    assert box.calls() == [] and box.journal()["state"] == "DDL_STARTED"
+    assert box.selection()["jax_platform_revision"] == "a" * 40
+    # The way back the line names: the same rollback completes (here the dump was never needed).
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_a_resume_whose_selection_is_invalid_is_refused_before_stopping_anything_and_the_rollback_repairs_it(box):
+    _activation_whose_rollback_set_the_previous_selection_back(box)
+    selection = box.root / "platform-pair-selection.json"
+    selection.unlink()
+    selection.write_text("{\n", encoding="utf-8")
+    box.reset_calls()
+    resumed = box.activate(timer_active=False)
+    assert resumed.returncode == 1
+    assert resumed.stderr.splitlines()[-2:] == [
+        "Office pair selection is invalid",
+        "the journal of the activation remains and the selection does not name its release: go on with the same command and --rollback",
+    ]
+    assert box.calls() == [] and box.journal()["state"] == "DDL_STARTED"
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
