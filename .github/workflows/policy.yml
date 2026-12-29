@@ -3873,7 +3873,13 @@ jobs:
           #   se corrige (misma cuenta). Base del runner 3934 + delta local +53 (master 6f5094b local 3932 -> rama 3985, mismo comando,
           #   MariaDB 12.3.3 efimera --network none, base LIMPIA, jax en el head de #366; las mismas 3 de test_base_por_sesion fallan
           #   en los dos por el entorno local). Sin DB no suma (usan `client`). El runner confirma el absoluto.
-          PISO_PASSED = 3987
+          # 3987 -> 4863 (#258, fase 0 de la administracion general de la Oficina, OP 531, 2026-12-29): piso al MEDIDO del runner.
+          #   Base del runner sobre 70ef61d4 (corrida 52599359807): 4860 passed + 1 que fallo por carga del corredor
+          #   (tests/test_adjuntos_chat_endpoint.py::test_carga_e3_20_usuarios..., lazo de eventos; ajena a la rama: backend/
+          #   solo cambia en tests/) = 4861; +2 textuales del runbook (item 13) = 4863. Delta propio de la rama, por archivo:
+          #   +59 test_office_pair_activation_e2e, +15 test_office_db_backup, +15 test_office_pair_install, +13
+          #   test_office_upgrade_drill, +8 test_office_base_runtime_upgrade = +110 con DB y sin DB. El runner confirma el absoluto.
+          PISO_PASSED = 4863
           MAX_SKIPS = 1
 
           print(f"colectados={total} passed={passed} skipped={skip} "
@@ -5011,7 +5017,11 @@ jobs:
       #   +11 (master 2435 -> mezcla 2446, JAX_CI_NO_DB=1, 1501 -> 1540 skipped, mismo comando, jax en el head de #366). El runner confirma.
       # 2446 -> 2446 (ronda 8 de #210): sin cambio. Las 3 pruebas nuevas de despacho piden `client` y se saltan sin DB: medido con
       #   JAX_CI_NO_DB=1, mismo comando, 2446 passed / 1543 skipped (los 1540 de la mezcla + las 3 nuevas).
-      JAX_CI_MIN_PASSED: "2446"
+      # 2446 -> 2934 (#258, fase 0 de la administracion general de la Oficina, OP 531, 2026-12-29): piso al MEDIDO del runner.
+      #   Base del runner sobre 70ef61d4 (corrida 52599359807, backend-tests-no-db): colectados=4865 passed=2932 skipped=1933
+      #   failed=0; +2 textuales del runbook (item 13) = 2934. El piso venia de la ronda 8 de #210 y los PR posteriores no lo
+      #   subieron; el delta propio de la rama es +110 (el mismo detalle que en PISO_PASSED). El runner confirma el absoluto.
+      JAX_CI_MIN_PASSED: "2934"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
