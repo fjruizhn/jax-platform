@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install only the dedicated Office database or API units from an exact SHA.
+# Install or upgrade the dedicated Office base runtime from an exact SHA.
 set -euo pipefail
 umask 077
 source_repo=
@@ -12,12 +12,12 @@ while [[ $# -gt 0 ]]; do
     --revision) revision=${2:?}; shift ;;
     --phase) phase=${2:?}; shift ;;
     --server-id) server_id=${2:?}; shift ;;
-    -h|--help) echo 'usage: install-office-base-runtime.sh --source REPOSITORY --revision FULL_SHA --phase database|migration|services [--server-id DECIMAL]'; exit 0 ;;
+    -h|--help) echo 'usage: install-office-base-runtime.sh --source REPOSITORY --revision FULL_SHA --phase database|migration|services|upgrade [--server-id DECIMAL]'; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
   shift
 done
-[[ $(id -u) == 0 && -d $source_repo && $revision =~ ^[0-9a-f]{40}$ && $phase =~ ^(database|migration|services)$ ]] || {
+[[ $(id -u) == 0 && -d $source_repo && $revision =~ ^[0-9a-f]{40}$ && $phase =~ ^(database|migration|services|upgrade)$ ]] || {
   echo 'root, repository, full revision, and phase required' >&2; exit 2;
 }
 [[ $(GIT_NO_REPLACE_OBJECTS=1 git -C "$source_repo" rev-parse "$revision^{commit}") == "$revision" ]] || {
@@ -33,6 +33,8 @@ GIT_NO_REPLACE_OBJECTS=1 git -C "$source_repo" archive --format=tar "$revision" 
   ops/virtualoffice/mariadb/docker-compose.yml \
   ops/virtualoffice/office-pair-exec.py \
   ops/virtualoffice/install-office-pair-release.py \
+  ops/virtualoffice/activate-office-pair-release.sh \
+  ops/virtualoffice/office-db-backup.py \
   ops/virtualoffice/office-dedicated-mariadb-admin-transport.sh \
   ops/virtualoffice/provision-office-os-users.sh \
   ops/virtualoffice/systemd/axioma-office-database.service \
@@ -93,6 +95,8 @@ if [[ $phase == database ]]; then
   install -o root -g root -m 0644 "$stage/ops/migration/pair_artifact_readiness.py" /opt/axioma-office-pair/libexec/pair_artifact_readiness.py
   install -o root -g root -m 0644 "$base/office-pair-exec.py" /usr/local/libexec/axioma-office-pair-exec.py
   install -o root -g root -m 0750 "$base/install-office-pair-release.py" /usr/local/libexec/axioma-office-pair-install
+  install -o root -g root -m 0750 "$base/activate-office-pair-release.sh" /usr/local/libexec/axioma-office-pair-activate
+  install -o root -g root -m 0750 "$base/office-db-backup.py" /usr/local/libexec/axioma-office-db-backup
   install -d -o root -g root -m 0755 /usr/local/libexec/axioma-office-db-runtime
   install -o root -g root -m 0750 "$stage/ops/migration/provision-db-runtime.sh" /usr/local/libexec/axioma-office-db-runtime/provision-db-runtime.sh
   install -o root -g root -m 0644 "$stage/ops/migration/runtime-table-privileges-v1.txt" /usr/local/libexec/axioma-office-db-runtime/runtime-table-privileges-v1.txt
@@ -114,6 +118,43 @@ else
     install -o root -g root -m 0750 "$base/provision-office-os-users.sh" /usr/local/libexec/axioma-office-provision-os-users
     /usr/local/libexec/axioma-office-provision-os-users
     install -o root -g root -m 0644 "$base/systemd/axioma-office-migrate.service" /etc/systemd/system/axioma-office-migrate.service
+  elif [[ $phase == upgrade ]]; then
+    # An upgrade (OP 531) replaces the whole runtime the other phases install,
+    # except the database files: their phase runs with the container stopped.
+    # The migrator is a oneshot unit: while it runs it is `activating`, which
+    # `is-active` does not report, so refuse every state but inactive and failed.
+    for unit in axioma-office-backend.service axioma-office-migrate.service; do
+      state=$(systemctl show "$unit" -p ActiveState --value)
+      [[ $state == inactive || $state == failed ]] || {
+        echo 'stop the Office API and migrator before replacing the runtime' >&2
+        exit 1
+      }
+    done
+    # The readiness compares these two with the revision in every phase: refuse
+    # before replacing anything unless the installed ones already are the target ones.
+    for file in mariadb/docker-compose.yml:/etc/axioma-office/mariadb/compose.yml \
+                systemd/axioma-office-database.service:/etc/systemd/system/axioma-office-database.service; do
+      tracked=${file%%:*}
+      installed=${file#*:}
+      if [[ ! -f $installed || -L $installed || $(stat -c '%U:%G:%a' "$installed") != root:root:644 ]] ||
+         ! cmp -s "$base/$tracked" "$installed"; then
+        echo 'installed Office database files differ from the target release; the database phase is required first' >&2
+        exit 1
+      fi
+    done
+    install -o root -g root -m 0644 "$stage/ops/migration/pair_artifact_readiness.py" /opt/axioma-office-pair/libexec/pair_artifact_readiness.py
+    install -o root -g root -m 0644 "$base/office-pair-exec.py" /usr/local/libexec/axioma-office-pair-exec.py
+    install -o root -g root -m 0750 "$base/install-office-pair-release.py" /usr/local/libexec/axioma-office-pair-install
+    install -o root -g root -m 0750 "$stage/ops/migration/provision-db-runtime.sh" /usr/local/libexec/axioma-office-db-runtime/provision-db-runtime.sh
+    install -o root -g root -m 0644 "$stage/ops/migration/runtime-table-privileges-v1.txt" /usr/local/libexec/axioma-office-db-runtime/runtime-table-privileges-v1.txt
+    install -o root -g root -m 0644 "$stage/ops/migration/runtime-table-privileges-v2.txt" /usr/local/libexec/axioma-office-db-runtime/runtime-table-privileges-v2.txt
+    install -o root -g root -m 0750 "$base/office-dedicated-mariadb-admin-transport.sh" /usr/local/libexec/axioma-office-mariadb-admin
+    install -o root -g root -m 0750 "$base/provision-office-os-users.sh" /usr/local/libexec/axioma-office-provision-os-users
+    /usr/local/libexec/axioma-office-provision-os-users
+    install -o root -g root -m 0644 "$base/systemd/axioma-office-migrate.service" /etc/systemd/system/axioma-office-migrate.service
+    install -o root -g root -m 0644 "$base/systemd/axioma-office-backend.service" /etc/systemd/system/axioma-office-backend.service
+    install -o root -g root -m 0750 "$base/activate-office-pair-release.sh" /usr/local/libexec/axioma-office-pair-activate
+    install -o root -g root -m 0750 "$base/office-db-backup.py" /usr/local/libexec/axioma-office-db-backup
   else
     if systemctl is-active --quiet axioma-office-backend.service; then
       echo 'stop the Office API before replacing its unit' >&2; exit 1
