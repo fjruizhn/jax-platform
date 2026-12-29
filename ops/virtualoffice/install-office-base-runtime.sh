@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Install only the dedicated Office database or API units from an exact SHA.
+# Install or upgrade the dedicated Office base runtime from an exact SHA.
 set -euo pipefail
 umask 077
 source_repo=
@@ -121,9 +121,27 @@ else
   elif [[ $phase == upgrade ]]; then
     # An upgrade (OP 531) replaces the whole runtime the other phases install,
     # except the database files: their phase runs with the container stopped.
-    if systemctl is-active --quiet axioma-office-backend.service || systemctl is-active --quiet axioma-office-migrate.service; then
-      echo 'stop the Office API and migrator before replacing the runtime' >&2; exit 1
-    fi
+    # The migrator is a oneshot unit: while it runs it is `activating`, which
+    # `is-active` does not report, so refuse every state but inactive and failed.
+    for unit in axioma-office-backend.service axioma-office-migrate.service; do
+      state=$(systemctl show "$unit" -p ActiveState --value)
+      [[ $state == inactive || $state == failed ]] || {
+        echo 'stop the Office API and migrator before replacing the runtime' >&2
+        exit 1
+      }
+    done
+    # The readiness compares these two with the revision in every phase: refuse
+    # before replacing anything unless the installed ones already are the target ones.
+    for file in mariadb/docker-compose.yml:/etc/axioma-office/mariadb/compose.yml \
+                systemd/axioma-office-database.service:/etc/systemd/system/axioma-office-database.service; do
+      tracked=${file%%:*}
+      installed=${file#*:}
+      if [[ ! -f $installed || -L $installed || $(stat -c '%U:%G:%a' "$installed") != root:root:644 ]] ||
+         ! cmp -s "$base/$tracked" "$installed"; then
+        echo 'installed Office database files differ from the target release; the database phase is required first' >&2
+        exit 1
+      fi
+    done
     install -o root -g root -m 0644 "$stage/ops/migration/pair_artifact_readiness.py" /opt/axioma-office-pair/libexec/pair_artifact_readiness.py
     install -o root -g root -m 0644 "$base/office-pair-exec.py" /usr/local/libexec/axioma-office-pair-exec.py
     install -o root -g root -m 0750 "$base/install-office-pair-release.py" /usr/local/libexec/axioma-office-pair-install

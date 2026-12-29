@@ -18,6 +18,25 @@ NOT_REPLACED_BY_UPGRADE = {
     "/etc/systemd/system/axioma-office-database.service",
     "/opt/axioma-office-pair/.runtime.lock",
 }
+# Every ActiveState but inactive and failed refuses: the migrator is a oneshot
+# unit, and while it runs it is `activating`, which `is-active` does not report.
+# Indented as inside the upgrade branch, where the test looks for it.
+GUARD = "\n".join([
+    "    for unit in axioma-office-backend.service axioma-office-migrate.service; do",
+    '      state=$(systemctl show "$unit" -p ActiveState --value)',
+    "      [[ $state == inactive || $state == failed ]] || {",
+    "        echo 'stop the Office API and migrator before replacing the runtime' >&2",
+    "        exit 1",
+    "      }",
+    "    done",
+]) + "\n"
+DATABASE_FILES = (("mariadb/docker-compose.yml", "/etc/axioma-office/mariadb/compose.yml"),
+                  ("systemd/axioma-office-database.service",
+                   "/etc/systemd/system/axioma-office-database.service"))
+DATABASE_PREFLIGHT_REFUSAL = (
+    "echo 'installed Office database files differ from the target release; "
+    "the database phase is required first' >&2\n"
+    "        exit 1\n")
 
 
 def _installed(text):
@@ -31,6 +50,12 @@ def _upgrade_branch(installer):
     before, rest = installer.split("elif [[ $phase == upgrade ]]; then\n", 1)
     upgrade, after = rest.split("\n  else\n", 1)
     return before, upgrade, after
+
+
+def _at(text, needle):
+    """Offset of ``needle`` in ``text``, naming it when it is absent."""
+    assert needle in text, needle
+    return text.index(needle)
 
 
 def test_every_file_readiness_checks_is_archived_by_the_installer():
@@ -58,13 +83,25 @@ def test_readiness_treats_upgrade_like_services():
 
 def test_upgrade_refuses_while_the_api_or_the_migrator_runs():
     upgrade = _upgrade_branch(INSTALLER.read_text(encoding="utf-8"))[1]
-    guard = ("if systemctl is-active --quiet axioma-office-backend.service || "
-             "systemctl is-active --quiet axioma-office-migrate.service; then\n"
-             "      echo 'stop the Office API and migrator before replacing the runtime' >&2; exit 1\n"
-             "    fi\n")
-    assert guard in upgrade
+    assert GUARD in upgrade
+    # `is-active --quiet` reports a running oneshot migrator (`activating`) as not
+    # active: the upgrade must never go back to it.
+    assert "is-active --quiet" not in upgrade
     # Nothing is replaced before the guard has let the phase through.
-    assert upgrade.index(guard) < upgrade.index("install -o root")
+    assert _at(upgrade, GUARD) < _at(upgrade, "install -o root")
+
+
+def test_upgrade_checks_the_installed_database_files_before_replacing_anything():
+    upgrade = _upgrade_branch(INSTALLER.read_text(encoding="utf-8"))[1]
+    # The readiness compares these two with the revision in every phase and the
+    # upgrade does not replace them: a target release that changes either is
+    # refused before the first install, not after twelve of them.
+    for tracked, installed in DATABASE_FILES:
+        assert f"{tracked}:{installed}" in upgrade
+    assert 'cmp -s "$base/$tracked" "$installed"' in upgrade
+    # Guard, then the pre-flight with its refusal, then the first replacement.
+    assert _at(upgrade, GUARD) < _at(upgrade, "for file in ") < _at(
+        upgrade, DATABASE_PREFLIGHT_REFUSAL) < _at(upgrade, "install -o root")
 
 
 def test_upgrade_replaces_every_non_database_file_and_reruns_the_os_provisioner():
@@ -81,3 +118,25 @@ def test_readiness_inner_condition_includes_upgrade():
     # it is what makes the upgrade check the API unit and the runtime environment.
     readiness = READINESS.read_text(encoding="utf-8")
     assert "if [[ $phase == services || $phase == upgrade ]]; then" in readiness
+
+
+def _function_body(text, name):
+    """The lines between ``name() {`` and its closing brace."""
+    match = re.search(rf"^{name}\(\) \{{\n(.*?)^\}}", text, re.M | re.S)
+    assert match, f"{name}() not found"
+    return match.group(1)
+
+
+def test_check_file_names_the_installed_file_on_stderr_before_every_exit():
+    body = _function_body(READINESS.read_text(encoding="utf-8"), "check_file")
+    # Absent, a symlink or with an unsafe owner or mode; then different from the
+    # revision.  No other exit, no bare exit, never a silent one.
+    assert re.findall(r"\bexit \d*\b", body) == ["exit 1", "exit 1"]
+    lines = body.splitlines()
+    for index, line in enumerate(lines):
+        if re.search(r"\bexit 1\b", line):
+            assert line.strip() == "exit 1"
+            assert re.fullmatch(r'\s*echo "[^"]*\$installed[^"]*" >&2', lines[index - 1]), lines[index - 1]
+    # The comparison is a pipeline under `set -o pipefail`: a failing `git show`
+    # must reach its message too, so the pipeline opens the guarded block.
+    assert re.search(r'show "\$revision:\$tracked" \| cmp -s - "\$installed" \|\| \{$', body, re.M), body

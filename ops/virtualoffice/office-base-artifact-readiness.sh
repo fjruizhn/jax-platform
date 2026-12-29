@@ -14,8 +14,14 @@ for path in /etc/axioma-office/mariadb /var/lib/axioma-office-mariadb /var/lib/a
 done
 check_file() {
   local tracked=$1 installed=$2 owner_mode=$3
-  [[ -f $installed && ! -L $installed && $(stat -c '%U:%G:%a' "$installed") == "$owner_mode" ]] || exit 1
-  GIT_NO_REPLACE_OBJECTS=1 git -C "$source_repo" show "$revision:$tracked" | cmp -s - "$installed"
+  [[ -f $installed && ! -L $installed && $(stat -c '%U:%G:%a' "$installed") == "$owner_mode" ]] || {
+    echo "installed Office file is missing, a symlink, or not $owner_mode: $installed" >&2
+    exit 1
+  }
+  GIT_NO_REPLACE_OBJECTS=1 git -C "$source_repo" show "$revision:$tracked" | cmp -s - "$installed" || {
+    echo "installed Office file differs from the reviewed revision: $installed" >&2
+    exit 1
+  }
 }
 check_file ops/virtualoffice/mariadb/docker-compose.yml /etc/axioma-office/mariadb/compose.yml root:root:644
 check_file ops/virtualoffice/office-dedicated-mariadb-admin-transport.sh /usr/local/libexec/axioma-office-mariadb-admin root:root:750
