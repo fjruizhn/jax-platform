@@ -3888,7 +3888,11 @@ jobs:
           #   y no entra en este conteo. Delta propio de la rama, por archivo:
           #   +59 test_office_pair_activation_e2e, +15 test_office_db_backup, +15 test_office_pair_install, +13
           #   test_office_upgrade_drill, +8 test_office_base_runtime_upgrade = +110 con DB y sin DB. El runner confirma el absoluto.
-          PISO_PASSED = 4862
+          # 4862 -> 4863 (#258, item 14 de la fase 0, OP 531, 2026-12-29): el corredor confirmo 4862 sobre 62379e8f
+          #   (corrida 52612703705: colectados=4867 passed=4862 skipped=5 failed=0, paso de piso en verde). +1 textual
+          #   del runbook (el recibo mas reciente de la revision; test_office_pair_install 20 -> 21) = 4863, con DB y
+          #   sin DB (JAX_CI_MIN_PASSED 2934 -> 2935). El runner confirma el absoluto.
+          PISO_PASSED = 4863
           MAX_SKIPS = 1
 
           print(f"colectados={total} passed={passed} skipped={skip} "
@@ -5030,7 +5034,10 @@ jobs:
       #   Base del runner sobre 70ef61d4 (corrida 52599359807, backend-tests-no-db): colectados=4865 passed=2932 skipped=1933
       #   failed=0; +2 textuales del runbook (item 13) = 2934. El piso venia de la ronda 8 de #210 y los PR posteriores no lo
       #   subieron; el delta propio de la rama es +110 (el mismo detalle que en PISO_PASSED). El runner confirma el absoluto.
-      JAX_CI_MIN_PASSED: "2934"
+      # 2934 -> 2935 (#258, item 14 de la fase 0, OP 531, 2026-12-29): el corredor confirmo 2934 sobre 62379e8f (corrida
+      #   52612703705, backend-tests-no-db: colectados=4867 passed=2934 skipped=1933 failed=0, piso respetado). +1 textual del
+      #   runbook (el recibo mas reciente de la revision; test_office_pair_install 20 -> 21). El runner confirma el absoluto.
+      JAX_CI_MIN_PASSED: "2935"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
