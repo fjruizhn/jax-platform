@@ -524,9 +524,10 @@ niega otra vez igual. La causa es una de tres: la selección no nombra el
 release del diario (una vuelta atrás la repuso al release anterior y falló
 después), el release revisado ya no tiene el resumen de la orden o el atestador
 lo rechaza, o el `--previous-manifest-sha256` de la orden no es el del release
-que estaba activo antes. Con el diario aún en `PRE_DDL` y otro digest en la
-orden, la negativa imprime solo su causa, que ya dice qué digest pasar: nada
-corrió la migración nueva.
+que estaba activo antes. Esta última imprime la causa y esa misma línea con
+el diario en cualquiera de los dos estados, `PRE_DDL` o `DDL_STARTED`, porque
+el diario solo existe desde el paso 8 de la activación, con la Oficina ya
+detenida. La vuelta atrás con otro digest imprime solo la causa.
 Un cerrojo que no se toma después de la parada (el de runtime, cuando un
 proceso que el lanzador arrancó sigue vivo y lo sujeta) o que no admite abrirse
 sale con la causa, la línea `RECOVERY_REQUIRED` y la de los servicios

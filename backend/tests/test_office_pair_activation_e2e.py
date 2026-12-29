@@ -1240,15 +1240,17 @@ def test_a_resume_whose_release_the_attester_refuses_is_refused_before_stopping_
 
 
 @requires_sudo
-def test_a_resume_with_another_predecessor_digest_is_refused_before_stopping_anything_and_names_the_way_back_once_the_migration_may_have_started(box):
+def test_a_resume_with_another_predecessor_digest_is_refused_before_stopping_anything_and_names_the_way_back_at_either_journal_state(box):
     # The command line repeats the digest of the release that was active before; another one
-    # refuses the run.  Before the durable mark nothing ran the new migration: the cause alone
-    # says which digest to pass.
+    # refuses the run.  The journal is written by step 8 only, after the stop of step 6: at
+    # either state the Office was already stopped by the interrupted activation, so the refusal
+    # names the way back before the durable mark too.
     assert box.activate(JAX_OFFICE_PAIR_TEST_KILL_AT="after_publish").returncode != 0
     assert box.journal()["state"] == "PRE_DDL"
     box.reset_calls()
     refused = box.activate(extra=["--previous-manifest-sha256", "f" * 64], timer_active=False)
-    assert refused.returncode == 1 and refused.stderr.splitlines()[-1] == ANOTHER_DIGEST
+    assert refused.returncode == 1
+    assert refused.stderr.splitlines()[-2:] == [ANOTHER_DIGEST, RESUME_LINE]
     assert box.calls() == [] and box.journal()["state"] == "PRE_DDL"
     # The right digest resumes that activation up to its migration, which fails as before.
     assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1", timer_active=False).returncode == 1

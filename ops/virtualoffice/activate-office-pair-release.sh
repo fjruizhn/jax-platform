@@ -672,11 +672,11 @@ case $journal_state in
     fi
     exit 1 ;;
   PRE_DDL|DDL_STARTED)
-    # The line of the resume follows the cause only when the new migration may have run and
-    # this command is not the rollback itself; at PRE_DDL, and for a rollback, the cause of
-    # the digest is the whole message.
+    # A journal exists only from step 8, which runs after the stop of step 6, so every refused
+    # forward resume (PRE_DDL or DDL_STARTED) names the way back: the Office was already
+    # stopped by the activation that was interrupted.  A rollback keeps the cause alone.
     journal_predecessor_is || {
-      [[ $journal_state == DDL_STARTED && $rollback == 0 ]] || exit 1
+      [[ $rollback == 0 ]] || exit 1
       resume_refused
     } ;;
 esac
