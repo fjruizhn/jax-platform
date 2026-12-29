@@ -540,7 +540,10 @@ servidor, en una base temporal, y después de la importación se devuelven a las
 cuentas. Nunca salen al terminal: solo dos conteos. La base se recrea con el
 juego de caracteres y el cotejamiento medidos en ese momento; Compose declara
 `utf8mb4` y `utf8mb4_uca1400_ai_ci`. El volcado de una sola base no trae
-`CREATE DATABASE` ni `USE`: por eso van delante.
+`CREATE DATABASE` ni `USE`: por eso van delante. Son cuatro bloques y van en
+este orden: medir, guardar los hashes, contarlos, restaurar.
+
+**Medir.**
 
 ```bash
 test "$(sudo systemctl show axioma-office-backend.service -p ActiveState --value)" = inactive
@@ -553,14 +556,25 @@ print(found[0])
 PY
 )
 PRE_DUMP=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["dump"])' "$PRE_RECEIPT")
-test "$(sudo sha256sum "$PRE_DUMP")" = "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$PRE_RECEIPT")  $(basename "$PRE_DUMP")"
+test "$(sudo sha256sum "$PRE_DUMP" | cut -d' ' -f1)" = "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$PRE_RECEIPT")"
 SCHEMA=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<"SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'axioma_office';")
 CHARSET=${SCHEMA%%$'\t'*}
 COLLATION=${SCHEMA##*$'\t'}
+```
+
+**Guardar los hashes vivos.** Una sola vez por restauración: con la base
+temporal ya creada, su `CREATE DATABASE` falla con `ERROR 1007`.
+
+```bash
 sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
 CREATE DATABASE axioma_restore_hashes;
 CREATE TABLE axioma_restore_hashes.jax_users_password_hash AS SELECT user_id, password_hash FROM axioma_office.jax_users;
 SQL
+```
+
+**Contar los hashes guardados.**
+
+```bash
 HASH_COUNTS=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
 SELECT COUNT(*), COALESCE(SUM(password_hash NOT REGEXP '^\\$2[aby]\\$[0-9]{2}\\$[./A-Za-z0-9]{53}$'), 0) FROM axioma_restore_hashes.jax_users_password_hash;
 SQL
@@ -572,7 +586,11 @@ test "$HASH_ODD" = 0
 ```
 
 El primer número tiene que ser mayor que 0 y el segundo 0; si no, parar: sin
-hashes vivos en buen estado no hay nada que devolver.
+hashes vivos en buen estado no hay nada que devolver. Si la consulta falla con
+`ERROR 1146` o `1049` (la tabla o la base temporal no existen), el bloque
+anterior no llegó a terminar: seguir por «Repetir una restauración cortada».
+
+**Restaurar el volcado y devolver los hashes.**
 
 ```bash
 sudo /usr/local/libexec/axioma-office-mariadb-admin <<SQL
@@ -598,13 +616,45 @@ sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'DROP DATABASE axioma_res
 
 Los conteos tienen que ser los del recibo. Si después de devolver los hashes
 queda alguna cuenta sin hash bcrypt (estaba en el volcado y en vivo ya no
-existía), parar y decidirlo con Fernando. La base temporal se borra antes de
-seguir, y nada de lo que corre dentro de `--rollback` ni ninguna compuerta
-enumera esquemas. Repetir el mismo comando con `--rollback`, que reseala con el
+existía), parar y decidirlo con Fernando. La base temporal la borra este
+bloque, en su última línea y solo después de la cuenta de 0; nunca se borra a
+mano para «limpiar y repetir» (abajo, «Repetir una restauración cortada»).
+Nada de lo que corre dentro de `--rollback` ni ninguna compuerta enumera
+esquemas. Repetir el mismo comando con `--rollback`, que reseala con el
 migrador anterior, repone privilegios, auxiliares y trabajadores y arranca el
 release anterior. Por último, entrar con la contraseña existente de la cuenta
 propietaria, la superadministradora, como ordena la §3: es la prueba de que los
 hashes volvieron.
+
+**Repetir una restauración cortada.** Un intento que se cortó después del
+`DROP` deja en la base temporal la **única** copia de los hashes vivos:
+borrarla los pierde. Lo que decide cómo repetir es la tabla de la base
+temporal, nunca el aspecto de `axioma_office` (más de cero tablas hay tanto
+antes del `DROP` como después de una importación cortada o completa). Repetir
+el bloque **Contar los hashes guardados**:
+
+- Si imprime los dos conteos, el intento anterior llegó a guardar los hashes;
+  no se sabe si el `DROP` corrió y da igual: la base temporal **no se borra** y
+  el bloque **Guardar los hashes vivos** no se repite. Seguir con **Restaurar
+  el volcado y devolver los hashes**. En otra terminal, antes de ese bloque
+  repetir **Medir**, que solo lee.
+- Si imprime los conteos pero no pasan (por ejemplo 0 cuentas: el corte cayó
+  dentro de la creación de la tabla), la base temporal no guardó nada y el
+  `DROP` tampoco corrió: usar el bloque de abajo, que en ese caso sí la borra,
+  y repetir desde **Guardar los hashes vivos**.
+- Si falla con `ERROR 1146` o `1049`, el intento se cortó antes de que los
+  hashes se guardaran, y por tanto antes del `DROP`: la base de la Oficina
+  está intacta. Quitar la base temporal con este bloque, que se niega si la
+  tabla guardó alguna fila, y repetir desde **Guardar los hashes vivos**.
+
+```bash
+KEPT=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = "axioma_restore_hashes" AND table_name = "jax_users_password_hash";')
+if [[ $KEPT == 1 ]]; then
+  KEPT=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT COUNT(*) FROM axioma_restore_hashes.jax_users_password_hash;')
+fi
+[[ $KEPT == 0 ]] || { echo 'the scratch database holds kept password hashes: it is not dropped; repeat only from the count block' >&2; exit 1; }
+sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'DROP DATABASE IF EXISTS axioma_restore_hashes;'
+```
 
 **8 · El frontend, después.** Con la API del release nuevo respondiendo, publicar
 el frontend del mismo `SHA` con `activate-public-release.sh` (instalado como

@@ -142,10 +142,18 @@ def test_upgrade_runbook_rolls_back_with_the_same_command_as_the_activation():
     assert rollbacks[0][:-1] == forwards[0] and rollbacks[0][-1] == "--rollback"
 
 
-def test_upgrade_runbook_restore_keeps_the_live_password_hashes_inside_the_server():
+def _restore_section() -> str:
     runbook = (SCRIPT.parents[2] / "docs/runbooks/office-dedicated-stack.md").read_text(encoding="utf-8")
+    return runbook[runbook.index("**`RESTORE_REQUIRED`"):]
+
+
+def _blocks(section: str) -> list[str]:
+    return re.findall(r"```bash\n(.*?)```", section, re.S)
+
+
+def test_upgrade_runbook_restore_keeps_the_live_password_hashes_inside_the_server():
+    section = _restore_section()
     backup = (SCRIPT.parents[2] / "ops/virtualoffice/office-db-backup.py").read_text(encoding="utf-8")
-    section = runbook[runbook.index("**`RESTORE_REQUIRED`"):]
     redacted = re.search(r"^REDACTED = b'([^']+)'$", backup, re.M)[1]
     hashed = re.search(r'^HASH = re\.compile\(rb"([^"]+)"\)', backup, re.M)[1]
     # The dump carries the redaction marker where the live hashes were: the live
@@ -154,12 +162,54 @@ def test_upgrade_runbook_restore_keeps_the_live_password_hashes_inside_the_serve
     kept = "CREATE TABLE axioma_restore_hashes.jax_users_password_hash AS SELECT user_id, password_hash FROM axioma_office.jax_users;"
     order = [section.index("CREATE DATABASE axioma_restore_hashes;")]
     for step in (kept, "DROP DATABASE axioma_office;", f"WHERE u.password_hash='{redacted}'",
-                 "DROP DATABASE axioma_restore_hashes;", "--rollback"):
+                 "DROP DATABASE axioma_restore_hashes;", "Repetir el mismo comando con `--rollback`"):
         order.append(section.index(step, order[-1] + 1))
-    # Both counts demand the backup's own HASH shape; the SQL literal doubles the backslashes.
+    assert len(re.findall(r"DROP DATABASE axioma_restore_hashes;", section)) == 1
+    # Both counts demand the backup's own HASH shape.  The SQL literal is that regex with
+    # every backslash doubled: the server reads one of each pair.  A literal with single
+    # backslashes matches nothing on a real server (measured), so the doubling is exact here.
     shapes = re.findall(r"NOT REGEXP '([^']+)'", section)
-    assert len(shapes) == 2 and shapes[0] == shapes[1]
-    assert shapes[0].strip("^$").replace("\\\\", "\\").replace("[0-9]", "\\d") == hashed
+    doubled = hashed.replace("\\d", "[0-9]").replace("\\", "\\\\")
+    assert shapes == ["^" + doubled + "$"] * 2
+
+
+def test_upgrade_runbook_restore_compares_only_the_digests_of_the_dump_and_its_receipt():
+    # The receipt carries the full path of the dump; sha256sum printed it next to its digest,
+    # so comparing whole lines never matched and stopped every restoration at this check.
+    checks = [line for line in _restore_section().splitlines() if "sha256sum" in line and "$PRE_DUMP" in line]
+    assert checks, "the restoration does not check the dump against its receipt"
+    for line in checks:
+        assert """sha256sum "$PRE_DUMP" | cut -d' ' -f1""" in line, line
+        assert '["sha256"]' in line and "basename" not in line, line
+
+
+def test_upgrade_runbook_second_attempt_of_the_restore_keeps_the_scratch_copy_of_the_hashes():
+    section = _restore_section()
+    blocks = _blocks(section)
+    # Creating the scratch copy and counting it are separate blocks: a second attempt repeats
+    # the count without the creation, whose CREATE DATABASE fails with ERROR 1007.
+    assert "ERROR 1007" in section
+    creating = [block for block in blocks if "CREATE DATABASE axioma_restore_hashes;" in block]
+    counting = [block for block in blocks if "HASH_COUNTS=" in block]
+    assert len(creating) == 1 and len(counting) == 1
+    assert "CREATE TABLE axioma_restore_hashes." in creating[0] and "HASH_COUNTS" not in creating[0]
+    assert "CREATE DATABASE" not in counting[0]
+    # The scratch copy is dropped by the restore block alone, after its zero count, never before.
+    assert "se borra antes de seguir" not in section
+    assert section.index("DROP DATABASE axioma_restore_hashes;") > section.index("""test "$ODD" = 0""")
+    # How a cut restoration is repeated is decided by the table of the scratch copy.  The
+    # tables of axioma_office say nothing: more than zero both before the DROP and after an
+    # import that was cut or completed, and only after the DROP is the scratch copy unique.
+    retry_at = section.index("**Repetir una restauración cortada.**")
+    assert retry_at > section.index("Repetir el mismo comando con `--rollback`")
+    retry = section[retry_at:]
+    assert 'SELECT COUNT(*) FROM axioma_restore_hashes.jax_users_password_hash;' in retry
+    assert 'table_schema = "axioma_office"' not in retry
+    # The one block that drops the scratch copy refuses while the table holds a row.
+    dropping = [block for block in _blocks(retry) if "DROP DATABASE IF EXISTS axioma_restore_hashes;" in block]
+    assert len(dropping) == 1
+    assert dropping[0].index("it is not dropped") < dropping[0].index("DROP DATABASE IF EXISTS axioma_restore_hashes;")
+
 
 
 def install(tmp_path, monkeypatch, platform_sha, *extra) -> dict:
