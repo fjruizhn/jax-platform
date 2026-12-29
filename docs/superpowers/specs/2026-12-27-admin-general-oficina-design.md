@@ -327,3 +327,5 @@ Total: 14–16 días de trabajo (la fase 0 pasó de 2–3 a 4–6 días tras med
 - Los nombres de archivo, la forma del cursor y el interior de los diálogos.
 - Si reenviar una invitación necesita ruta propia o basta con revocar y emitir con las que hay.
 - El cuerpo exacto del trigger de recibos ampliado.
+- (Fase 0, anotado el 29-dic) El activador de la Oficina, `ops/virtualoffice/activate-office-pair-release.sh`, duplica a propósito el bloque `transaction()` de `ops/migration/activate-platform-pair-release.sh`: el clásico es la ruta de activación de producción de JAX y esta fase no lo toca (lo fijan pruebas de contrato). Coste asumido: dos diarios que mantener en sincronía, acotado porque el lanzador valida el esquema y las dos partes tienen pruebas. Unificarlos es una decisión de diseño posterior, no un parche de esta fase.
+- (Fase 0, anotado el 29-dic) La actualización del par reemplaza los archivos que no son de la base. Si un release destino cambia `mariadb/docker-compose.yml` o la unidad de la base, el instalador se niega antes de tocar nada: ese cambio va por la fase `database`, con el contenedor parado, y exige el GO de Fernando en ese momento.
