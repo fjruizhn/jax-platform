@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -84,6 +85,46 @@ def test_first_install_runbook_supplies_invitation_configuration_before_runtime_
     ):
         assert f"{key}=" in runbook[:first_runtime_plan]
     assert "FRONTEND_ORIGIN=https://virtualoffice.axioma-ia.io" in runbook[:first_runtime_plan]
+
+
+def test_upgrade_runbook_orders_backup_and_drill_before_activation_and_names_rollback():
+    runbook = (SCRIPT.parents[2] / "docs/runbooks/office-dedicated-stack.md").read_text(encoding="utf-8")
+    section = runbook[runbook.index("## 5. Actualizar a otro release"):]
+    assert runbook.index("## 5. Actualizar a otro release") > runbook.index("## 4. Correo y publicación")
+    assert section.index("axioma-office-db-backup --output-dir") < section.index("axioma-office-pair-activate --release")
+    assert section.index("office-upgrade-drill.sh --previous-release") < section.index("axioma-office-pair-activate --release")
+    assert "--rollback" in section and "RESTORE_REQUIRED" in section
+    assert "/api/apariencia" in section and "/api/virtual-office/session" in section
+    # Section 3 names both tools to forbid them for the first install, so only
+    # the upgrade procedure is held to this: it must not name them at all.
+    assert "activate-platform-pair-release.sh" not in section and "bootstrap-pair-predecessor.py" not in section
+
+
+# Exactly the usage line of the activator: if the script changes its flags,
+# this fails until someone looks.
+ACTIVATOR_FLAGS = {"--release", "--source", "--revision", "--expected-jax-sha", "--expected-manifest-sha256",
+                   "--previous-manifest-sha256", "--measured-grantee-host", "--worker-wheelhouse", "--skip-workers", "--rollback"}
+
+
+def test_upgrade_runbook_names_only_flags_the_activator_accepts_and_only_lines_it_prints():
+    runbook = (SCRIPT.parents[2] / "docs/runbooks/office-dedicated-stack.md").read_text(encoding="utf-8")
+    section = runbook[runbook.index("## 5. Actualizar a otro release"):]
+    script = (SCRIPT.parents[2] / "ops/virtualoffice/activate-office-pair-release.sh").read_text(encoding="utf-8")
+    installer = (SCRIPT.parents[2] / "ops/virtualoffice/install-office-base-runtime.sh").read_text(encoding="utf-8")
+    joined = " ".join(line.rstrip("\\") for line in section.splitlines())
+    commands = re.findall(r"axioma-office-pair-activate\s+([^`\n]*)", joined)
+    assert commands, "the section does not activate the pair"
+    for command in commands:
+        for flag in re.findall(r"(?<![\w-])--?[a-z][a-z0-9-]*", command):
+            assert flag in ACTIVATOR_FLAGS, flag
+    assert "--kill-at" not in section and "--root" not in section
+    for line in ("RECOVERY_REQUIRED", "RESTORE_REQUIRED", "Office pair activated", "Office pair rolled back to",
+                 "a rollback was interrupted; rerun with --rollback", "the Office services are stopped",
+                 "WARNING: delivery timer left disabled", "finish by hand from the runbook"):
+        assert line in section, line
+        assert line in script, line
+    refused = "installed Office database files differ from the target release; the database phase is required first"
+    assert refused in section and refused in installer
 
 
 def install(tmp_path, monkeypatch, platform_sha, *extra) -> dict:

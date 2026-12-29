@@ -230,3 +230,370 @@ Luego construir/atestiguar el frontend del SHA y activar nginx según
 al listener `axioma-office-backend` y rutas SMTP enumeradas. Medir carga de
 login, directorio y proyectos con concurrencia real; registrar RPS y p95 en
 la Biblioteca antes de publicar.
+
+## 5. Actualizar a otro release
+
+Mueve la Oficina entera a otro par JAX/JXP sobre la misma base de datos. La
+activación detiene la API desde que empieza hasta que el release nuevo
+responde: va en una ventana de mantenimiento, con el respaldo vigente de
+`/var/lib/axioma-office-mariadb`. Cada valor se mide donde esta sección dice;
+nada se escribe de memoria.
+
+**1 · Requisitos.** `SHA` es el commit nuevo con CI verde y veredicto Sol sobre
+ese mismo SHA. `SOURCE` se prepara como en la §1 y además se extrae su árbol:
+el activador ejecuta desde ahí los instaladores de los trabajadores y el guion
+del temporizador de correo, que tienen que ser archivos reales. `MEASURED_HOST`
+se mide como en la §3.
+
+```bash
+set -euo pipefail
+SHA='SHA_COMPLETO_AUDITADO'
+SOURCE=$(sudo mktemp -d /var/tmp/office-reviewed.XXXXXXXX)
+sudo git -C "$SOURCE" init -q
+sudo git -C "$SOURCE" remote add origin https://github.com/fjruizhn/jax-platform.git
+sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" fetch --no-tags origin "$SHA"
+test "$(sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" rev-parse FETCH_HEAD^{commit})" = "$SHA"
+sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" fsck --strict --no-dangling
+sudo sh -c 'umask 022; GIT_NO_REPLACE_OBJECTS=1 git -C "$1" checkout --detach --force "$2"' sh "$SOURCE" "$SHA"
+test "$(sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" rev-parse HEAD)" = "$SHA"
+MEASURED_HOST=$(sudo docker inspect --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' axioma-office-mariadb)
+test -n "$MEASURED_HOST"
+test "$(sudo awk -F= '$1=="JAX_DB_GRANTEE_HOST" {print $2}' /etc/axioma-office/deployment.env)" = "$MEASURED_HOST"
+```
+
+**2 · El par nuevo desciende del instalado.** Medir el par instalado; esos dos
+valores van en `request.json` como `platform_predecessor` y `jax_predecessor`
+al construir el par de `SHA` según [despliegue.md](despliegue.md) §1. El
+activador rechaza un release cuyo linaje no desciende del par instalado.
+
+```bash
+sudo python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); print("platform_predecessor", x["jax_platform_revision"]); print("jax_predecessor", x["jax_revision"]); print("previous_manifest_sha256", x["manifest_sha256"])' /etc/axioma-office/platform-pair-selection.json
+sudo readlink /opt/axioma-office-pair/current
+```
+
+Adoptarlo como en la §3, con sus dos comprobaciones de que JAX no cambió, y
+medir los dos digests que la activación exige:
+
+```bash
+JAX_SHA='SHA_JAX_EMPAREJADO'
+PAIR_MANIFEST_SHA256='SHA256_DEL_MANIFIESTO_VERIFICADO'
+test "$(sudo sha256sum "/opt/jax-platform-pair/releases/$SHA-$JAX_SHA/pair-manifest.json" | cut -d' ' -f1)" = "$PAIR_MANIFEST_SHA256"
+PREVIOUS_MANIFEST_SHA256=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' /etc/axioma-office/platform-pair-selection.json)
+test "$(sudo sha256sum /opt/axioma-office-pair/current/pair-manifest.json | cut -d' ' -f1)" = "$PREVIOUS_MANIFEST_SHA256"
+```
+
+**3 · Las herramientas del release nuevo.** Instalar desde el objeto `SHA`,
+con el dueño, grupo y modo de la §1, los cuatro guiones que usa esta
+actualización: el instalador base, el instalador del par (el activador lo llama
+con `--stage-only`, que solo trae este release), el activador y el respaldo de
+la base. Ninguno lo usa la API en marcha.
+
+```bash
+STAGE=$(sudo mktemp /var/tmp/office-upgrade-tools.XXXXXXXX)
+for tool in install-office-base-runtime.sh:axioma-office-base-install install-office-pair-release.py:axioma-office-pair-install office-db-backup.py:axioma-office-db-backup; do
+  sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/${tool%%:*}" | sudo tee "$STAGE" >/dev/null
+  sudo install -o root -g root -m 0750 "$STAGE" "/usr/local/libexec/${tool##*:}"
+done
+sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/activate-office-pair-release.sh" | sudo tee "$STAGE" >/dev/null
+sudo install -o root -g root -m 0750 "$STAGE" /usr/local/libexec/axioma-office-pair-activate
+```
+
+Con el instalador del par ya nuevo, dejar el release destino copiado bajo
+`/opt/axioma-office-pair/releases`: el ensayo corre su migrador desde ahí. No
+lee ni mueve selección ni selector; repetido, responde `already staged`.
+
+```bash
+sudo unlink "$STAGE"
+sudo /usr/local/libexec/axioma-office-pair-install --stage-only \
+  --source-release "/opt/jax-platform-pair/releases/$SHA-$JAX_SHA" \
+  --expected-platform-sha "$SHA" --expected-jax-sha "$JAX_SHA" \
+  --expected-manifest-sha256 "$PAIR_MANIFEST_SHA256"
+```
+
+**4 · Respaldo, ensayo en clon y la decisión.** Antes de nada, dos archivos
+tienen que ser ya los del release nuevo: si alguno difiere, ir al punto 10.
+
+```bash
+sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/mariadb/docker-compose.yml" | sudo cmp -s - /etc/axioma-office/mariadb/compose.yml
+sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/systemd/axioma-office-database.service" | sudo cmp -s - /etc/systemd/system/axioma-office-database.service
+```
+
+El respaldo lo toma `axioma-office-db-backup --output-dir DIR`: exige el
+directorio ya creado, `root:root 0700` y vacío, prueba la restauración en un
+contenedor desechable y devuelve el recibo en su última línea de stdout.
+
+```bash
+MANUAL=/srv/jax-data/respaldo-oficina/manual-$(date -u +%Y%m%dT%H%M%SZ)
+sudo install -d -o root -g root -m 0700 "$MANUAL"
+RECEIPT=$(sudo /usr/local/libexec/axioma-office-db-backup --output-dir "$MANUAL")
+DUMP=$(printf '%s\n' "$RECEIPT" | python3 -c 'import json,sys; print(json.load(sys.stdin)["dump"])')
+printf '%s\n' "$RECEIPT"
+```
+
+El ensayo (`office-upgrade-drill.sh --previous-release DIR --target-release DIR
+--dump FILE`) restaura ese volcado en una MariaDB desechable publicada solo en
+`127.0.0.1` y corre contra la copia, en este orden, el migrador del release
+anterior, el del nuevo y otra vez el del anterior, cada uno como lo lanza su
+unidad. No toca la base de la Oficina. Su stdout es una línea JSON con
+`forward`, `rollback` y `steps`; la salida de cada migrador va a stderr con su
+paso. Sale 0 con `forward` en `ok`, 3 con `forward` en `failed` y 1, sin JSON,
+con una sola línea `drill refused: …`.
+
+```bash
+sudo "$SOURCE/ops/virtualoffice/tests/office-upgrade-drill.sh" --previous-release /opt/axioma-office-pair/current \
+  --target-release "/opt/axioma-office-pair/releases/$SHA-$JAX_SHA" --dump "$DUMP"
+```
+
+Anotar en OP 531 y en `TRASPASO.md` el volcado, su `sha256` y el veredicto.
+
+**Regla de decisión.** Con `"forward":"ok"` y `"rollback":"ok"` se sigue. Si
+`forward` no sale `ok`, el volcado o el release no sirven de punto de partida:
+no se activa. Si sale `ok` con `rollback` en `restore_required`, la vuelta atrás
+exigiría restaurar el volcado (parada y pérdida de lo escrito desde el
+respaldo): no se activa y se decide con Fernando en ese momento, con su GO.
+
+**5 · Activar.** Todas las banderas obligatorias y el wheelhouse, con los
+valores medidos arriba. El wheelhouse es el construido desde el
+`worker-requirements.lock` de `SHA` como indica
+[invitation-delivery-worker.md](invitation-delivery-worker.md); si el lock
+cambió, preparar otro antes de activar, porque el instalador de los
+trabajadores instala `--no-index --require-hashes` desde él.
+
+```bash
+WHEELHOUSE=/opt/axioma-office-dedicated-wheelhouse
+sudo test -d "$WHEELHOUSE"
+sudo test ! -L "$WHEELHOUSE"
+sudo cmp "$SOURCE/ops/virtualoffice/worker-requirements.lock" "$WHEELHOUSE/worker-requirements.lock"
+```
+
+En stdout, dos líneas: `Office pair activated /opt/axioma-office-pair/releases/$SHA-$JAX_SHA`
+y `Office pre-upgrade backup receipt: /srv/jax-data/respaldo-oficina/pre-upgrade/<UTC>-<primeros 8 de SHA>/receipt.json`.
+Todo lo demás va a stderr. Antes de detener nada, la activación toma su propio
+respaldo bajo `pre-upgrade/`: es el que usa la restauración del punto 7.
+
+```bash
+sudo /usr/local/libexec/axioma-office-pair-activate --release "/opt/jax-platform-pair/releases/$SHA-$JAX_SHA" \
+  --source "$SOURCE" --revision "$SHA" --expected-jax-sha "$JAX_SHA" \
+  --expected-manifest-sha256 "$PAIR_MANIFEST_SHA256" --previous-manifest-sha256 "$PREVIOUS_MANIFEST_SHA256" \
+  --measured-grantee-host "$MEASURED_HOST" --worker-wheelhouse "$WHEELHOUSE"
+```
+
+**6 · Verificar por conducta.** La API se sondea donde dice `runtime.env`, con
+las dos rutas que el activador exige.
+
+```bash
+BIND=$(sudo awk -F= '$1=="OFFICE_BACKEND_BIND" {print $2}' /etc/axioma-office/runtime.env)
+PORT=$(sudo awk -F= '$1=="OFFICE_BACKEND_PORT" {print $2}' /etc/axioma-office/runtime.env)
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 "http://$BIND:$PORT/api/apariencia")" = 200
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 "http://$BIND:$PORT/api/virtual-office/session")" = 401
+sudo systemctl is-active axioma-office-database.service axioma-office-migrate.service axioma-office-backend.service
+sudo systemctl is-active axioma-office-delivery.timer
+test "$(sudo readlink /opt/axioma-office-pair/current)" = "releases/$SHA-$JAX_SHA"
+test "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["jax_platform_revision"])' /etc/axioma-office/platform-pair-selection.json)" = "$SHA"
+sudo /usr/local/libexec/axioma-office-base-artifact-readiness "$SOURCE" "$SHA" --phase upgrade
+```
+
+Registrar el resultado en OP 531 y en `TRASPASO.md`: `SHA`, `JAX_SHA`, los dos
+digests, la hora y las lecturas de arriba.
+
+**7 · Volver atrás.** La vuelta atrás es el mismo comando con `--rollback`,
+mientras exista el diario de esa activación. Detiene temporizador, servicio de
+correo, API y migrador; repone la selección y `current` del release anterior;
+corre el migrador anterior dentro de una ventana; repone auxiliares y unidades
+desde la instantánea tomada antes del cambio; corre el provisionador anterior;
+repone el release anterior de los trabajadores; arranca su API y la comprueba;
+repone el temporizador; y aparta el diario como
+`activation-journal.rolled-back-<UTC>.json`. Imprime
+`Office pair rolled back to /opt/axioma-office-pair/releases/<anterior>`. Si la
+activación ya terminó, no hay diario y responde `nothing to roll back`.
+
+```bash
+sudo /usr/local/libexec/axioma-office-pair-activate --release "/opt/jax-platform-pair/releases/$SHA-$JAX_SHA" \
+  --source "$SOURCE" --revision "$SHA" --expected-jax-sha "$JAX_SHA" \
+  --expected-manifest-sha256 "$PAIR_MANIFEST_SHA256" --previous-manifest-sha256 "$PREVIOUS_MANIFEST_SHA256" \
+  --measured-grantee-host "$MEASURED_HOST" --rollback
+```
+
+Después, comprobar como en el punto 6 con el `current` anotado en el punto 2.
+La atestación `--phase` del release anterior no aplica: los guiones del punto 3
+quedan nuevos, porque la instantánea se toma después de instalarlos.
+
+Una vuelta atrás interrumpida dentro de una de sus ventanas deja el diario con
+el nombre `activation-journal.rollbacking.json`; una nueva corrida hacia
+adelante responde `a rollback was interrupted; rerun with --rollback`. Se repite
+el mismo comando con `--rollback`: toma su diario de vuelta y sigue.
+
+`RECOVERY_REQUIRED` (la migración nueva pudo confirmarse) sale cuando el diario
+está en `DDL_STARTED`: la causa, la línea
+`RECOVERY_REQUIRED: Office migration may have modified the database; rerun the same command to resume or pass --rollback`
+y, con los servicios ya detenidos,
+`the Office services are stopped; rerun this command or pass --rollback`.
+Mientras el diario exista nada arranca: el lanzador rechaza los dos releases.
+Se reanuda con el mismo comando, que sigue desde los auxiliares sin publicar
+otra vez, o se rueda atrás con `--rollback`. En ninguno de los dos casos se
+toca el diario a mano.
+
+**El callejón sin diario** (`after_recover_fail`). Solo llega en una vuelta
+atrás de una activación interrumpida antes de que arrancara la migración nueva
+(diario en `PRE_DDL`). El script repone la selección y `current` del release
+anterior, borra el diario y, si esa API no arranca o no contesta, deja las
+cuatro unidades detenidas y ningún diario; si el temporizador de correo estaba
+activo, su marca `activation-timer.was-active` sigue en su sitio. Imprime la
+causa y
+`the Office services are stopped, the previous release is selected again and no journal remains: finish by hand from the runbook`.
+Repetir el comando ya no sirve (`nothing to roll back`). Salir a mano:
+
+```bash
+sudo python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["release"], x["jax_platform_revision"])' /etc/axioma-office/platform-pair-selection.json
+sudo readlink /opt/axioma-office-pair/current
+test ! -e /opt/axioma-office-pair/activation-journal.json
+sudo systemctl start axioma-office-backend.service
+```
+
+La lectura y el enlace deben nombrar el release anterior, y arrancar la API
+corre antes su migrador. Comprobar las dos rutas y el `is-active` como en el
+punto 6. Si `activation-timer.was-active` existe, reponer el temporizador con
+el guion y la revisión que usa el activador para eso; esa marca se deja como
+está (punto 13):
+
+```bash
+PREVIOUS_REVISION=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["jax_platform_revision"])' /etc/axioma-office/platform-pair-selection.json)
+sudo "$SOURCE/ops/virtualoffice/enable-office-delivery-timer.sh" --source "$SOURCE" --revision "$PREVIOUS_REVISION"
+sudo systemctl is-active axioma-office-delivery.timer
+```
+
+**`RESTORE_REQUIRED`: restaurar el volcado** — solo con el GO de Fernando en
+ese momento. Significa que el release anterior no corre sobre el esquema o los
+privilegios migrados: el migrador anterior no terminó limpio
+(`migration service did not complete cleanly`) o el provisionador anterior los
+rechazó (`the previous provisioner refused the migrated privileges`). El script
+imprime `RESTORE_REQUIRED: the previous release cannot run on the migrated schema or privileges; restore the pre-upgrade dump (runbook section 5)`
+y hasta tres líneas `pre-upgrade backup receipt: <ruta>`. Deja las unidades
+detenidas, la selección y `current` ya en el release anterior y el diario en su
+sitio: nada arranca hasta que el diario se aparte, y eso solo lo hace el
+comando con `--rollback`. Si la causa fue `the helper snapshot of the previous release fails its digest`
+o `the helper snapshot could not be restored`, restaurar el volcado no lo
+repara: parar y escalar a la sesión con la ventana de Fernando.
+
+Se importa el recibo **más antiguo** de esa revisión (el volcado anterior a la
+primera vez que esa revisión tocó la base), con el transporte admin, que no
+recibe contraseña en la línea de comandos. La base se recrea con el juego de
+caracteres y el cotejamiento medidos en ese momento; Compose declara
+`utf8mb4` y `utf8mb4_uca1400_ai_ci`. El volcado de una sola base no trae
+`CREATE DATABASE` ni `USE`: por eso van delante.
+
+```bash
+test "$(sudo systemctl show axioma-office-backend.service -p ActiveState --value)" = inactive
+PRE_RECEIPT=$(sudo python3 -I - "${SHA:0:8}" <<'PY'
+import glob, sys
+found = sorted(glob.glob(f'/srv/jax-data/respaldo-oficina/pre-upgrade/*-{sys.argv[1]}/receipt.json'))
+if not found:
+    raise SystemExit('no pre-upgrade receipt of this revision')
+print(found[0])
+PY
+)
+PRE_DUMP=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["dump"])' "$PRE_RECEIPT")
+test "$(sudo sha256sum "$PRE_DUMP")" = "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$PRE_RECEIPT")  $(basename "$PRE_DUMP")"
+SCHEMA=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<"SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'axioma_office';")
+CHARSET=${SCHEMA%%$'\t'*}
+COLLATION=${SCHEMA##*$'\t'}
+sudo /usr/local/libexec/axioma-office-mariadb-admin <<SQL
+DROP DATABASE axioma_office;
+CREATE DATABASE axioma_office CHARACTER SET $CHARSET COLLATE $COLLATION;
+SQL
+{ printf 'USE axioma_office;\n'; sudo cat "$PRE_DUMP"; } | sudo /usr/local/libexec/axioma-office-mariadb-admin
+sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = "axioma_office" AND table_type = "BASE TABLE"; SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = "axioma_office"; SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = "axioma_office";'
+sudo python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["tables"], x["routines"], x["triggers"])' "$PRE_RECEIPT"
+```
+
+Los tres conteos deben ser los del recibo, en el mismo orden (tablas,
+rutinas, disparadores). El volcado guarda los hashes de contraseña sustituidos
+por `<HASH-REDACTADO-EN-EL-BACKUP>`: después de importarlo ninguna cuenta valida
+su contraseña. Por último, repetir el mismo comando con `--rollback`, que
+reseala con el migrador anterior, repone privilegios, auxiliares y trabajadores
+y arranca el release anterior.
+
+**8 · El frontend, después.** Con la API del release nuevo respondiendo, publicar
+el frontend del mismo `SHA` con `activate-public-release.sh` (instalado como
+`/usr/local/libexec/jax-office-activate-public-release.sh`) según
+[virtualoffice-public-ingress.md](virtualoffice-public-ingress.md). Su cerrojo
+es el del sitio, no el del par. Si esa publicación falla, la API queda en el
+release nuevo: no repetir la activación del par; se sigue el procedimiento
+público o se vuelve atrás con `--rollback`, y eso se decide con Fernando.
+
+**9 · El temporizador de JAX.** `axioma-office-invitation-worker.timer` apunta a
+`jax_memory`: no forma parte de este procedimiento, no se detiene ni se
+reinstala aquí, y su retiro es una decisión pendiente.
+
+**10 · Un release que cambia los archivos de la base** (`mariadb/docker-compose.yml`
+o la unidad `axioma-office-database.service`) — solo con el GO de Fernando en
+ese momento. La activación no lo admite: su paso 9 corre la fase `upgrade` del
+instalador base, que se niega con `installed Office database files differ from the target release; the database phase is required first`.
+Eso ocurre tarde, con los servicios ya detenidos y el diario ya en
+`DDL_STARTED`: la activación imprime `base runtime upgrade failed: phase=upgrade revision=<SHA> exit=1`,
+la línea `RECOVERY_REQUIRED` y `the Office services are stopped; rerun this command or pass --rollback`.
+Ninguna migración nueva corrió: salir con `--rollback` y venir aquí. Por eso
+los dos `cmp` del punto 4 se pasan antes de seguir.
+
+El camino es repetir primero la fase `database` del instalador base con el
+mismo `--server-id`. Leída esa rama: exige la unidad y el contenedor detenidos;
+rehace el modo de los cuatro directorios; conserva `root_password.txt` si
+existe y `compose.env` si declara ese mismo `server_id` (con otro se niega);
+reinstala Compose, transporte, lanzador, instaladores, provisionador,
+privilegios y la unidad de la base; y corre la atestación `--phase database`.
+No lee ni escribe `/var/lib/axioma-office-mariadb/data`. Los datos solo pueden
+cambiar al arrancar el contenedor si el nuevo Compose trae otra imagen:
+`MARIADB_AUTO_UPGRADE` actualiza entonces el directorio de datos, y MariaDB no
+baja de versión. Por eso, con el contenedor ya detenido, se copia primero el
+directorio de datos: las dos líneas `image:` dicen si hace falta.
+
+```bash
+SERVER_ID=$(sudo awk -F= '$1=="OFFICE_DB_SERVER_ID" {print $2}' /etc/axioma-office/mariadb/compose.env)
+test -n "$SERVER_ID"
+sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/mariadb/docker-compose.yml" | grep -F 'image:'
+grep -F 'image:' /etc/axioma-office/mariadb/compose.yml
+sudo systemctl stop axioma-office-delivery.timer axioma-office-delivery.service axioma-office-backend.service axioma-office-migrate.service
+sudo systemctl stop axioma-office-database.service
+sudo install -d -o root -g root -m 0700 /srv/jax-data/respaldo-oficina
+sudo tar --acls --xattrs -C / -cpf "/srv/jax-data/respaldo-oficina/datadir-$(date -u +%Y%m%dT%H%M%SZ).tar" var/lib/axioma-office-mariadb/data
+sudo /usr/local/libexec/axioma-office-base-install \
+  --source "$SOURCE" --revision "$SHA" --phase database --server-id "$SERVER_ID"
+sudo systemctl start axioma-office-database.service
+sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT @@server_id,@@hostname;'
+```
+
+El resultado debe ser `SERVER_ID` y `axioma-office-db`. Seguir desde el punto 4
+con la API todavía detenida: la Oficina no responde hasta que termine la
+activación.
+
+**11 · Un respaldo interrumpido con `kill -9`** puede dejar un contenedor
+`axioma-office-restore-test-*` con hasta 1 GiB de `tmpfs`. El siguiente
+respaldo se niega y lo nombra (`restore test container of an earlier run is
+still present`). Se quita con `sudo docker rm -f <nombre>`; nunca uno que no
+empiece por ese prefijo.
+
+**12 · `--skip-workers` es solo para ensayar.** No instala el runtime de
+entrega: entre dos revisiones que lo cambien, el paso del temporizador deja el
+correo apagado con `WARNING: delivery timer left disabled; rerun enable-office-delivery-timer.sh after fixing its preflight`.
+En producción siempre con `--worker-wheelhouse`. Si quedó apagado, se repone
+con los dos guiones del release activo:
+
+```bash
+sudo "$SOURCE/ops/virtualoffice/install-office-delivery-runtime.sh" --source "$SOURCE" --revision "$SHA"
+sudo "$SOURCE/ops/virtualoffice/enable-office-delivery-timer.sh" --source "$SOURCE" --revision "$SHA"
+sudo systemctl is-active axioma-office-delivery.timer
+```
+
+**13 · Archivos que el activador deja en la raíz del par y no se borran a
+mano.** `.activation.lock` y `.runtime.lock` son los cerrojos;
+`activation-timer.was-active` recuerda que una corrida interrumpida dejó el
+temporizador de correo apagado, y la siguiente lo repone a partir de él;
+`helper-snapshots/` guarda las instantáneas de auxiliares de cada activación;
+`activation-journal.rolled-back-<UTC>.json` son los diarios de las vueltas atrás
+terminadas. `activation-journal.json` y `activation-journal.rollbacking.json`
+solo existen mientras hay una activación en curso: los mueve el activador, nadie
+más.
+
+**14 · El ensayo también puede dejar un contenedor** `axioma-office-drill-test-*`
+si lo matan a mitad. Se quita igual que en el punto 11, y el siguiente ensayo se
+niega mientras exista (`drill container of an earlier run is still present`).
