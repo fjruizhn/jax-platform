@@ -602,9 +602,15 @@ comando con `--rollback`. Si la causa fue `the helper snapshot of the previous r
 o `the helper snapshot could not be restored`, restaurar el volcado no lo
 repara: parar y escalar a la sesión con la ventana de Fernando.
 
-Se importa el recibo **más antiguo** de esa revisión (el volcado anterior a la
-primera vez que esa revisión tocó la base), con el transporte admin, que no
-recibe contraseña en la línea de comandos. El volcado guarda los hashes de
+Se importa el recibo **más reciente** de esa revisión —el volcado que tomó esa
+activación justo antes de tocar la base— con el transporte admin, que no
+recibe contraseña en la línea de comandos. Cada activación fresca toma el suyo
+y la reanudación no lo repite, así que ese es siempre el de la activación que
+se deshace. Si la revisión tuvo más de un intento (una vuelta atrás y un
+intento nuevo), los recibos más viejos son volcados anteriores a lo escrito
+mientras tanto: volver a ellos lo perdería, y no se hace.
+
+El volcado guarda los hashes de
 contraseña sustituidos por `<HASH-REDACTADO-EN-EL-BACKUP>` y el `DROP` se
 llevaría los únicos hashes vivos: por eso, antes, se guardan dentro del
 servidor, en una base temporal, y después de la importación se devuelven a las
@@ -629,7 +635,8 @@ import glob, sys
 found = sorted(glob.glob(f'/srv/jax-data/respaldo-oficina/pre-upgrade/*-{sys.argv[1]}/receipt.json'))
 if not found:
     raise SystemExit('no pre-upgrade receipt of this revision')
-print(found[0])
+# Los directorios empiezan por su hora UTC: el último es el volcado que tomó la activación que se deshace.
+print(found[-1])
 PY
 )
 PRE_DUMP=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["dump"])' "$PRE_RECEIPT")
@@ -686,7 +693,8 @@ import glob, sys
 found = sorted(glob.glob(f'/srv/jax-data/respaldo-oficina/pre-upgrade/*-{sys.argv[1]}/receipt.json'))
 if not found:
     raise SystemExit('no pre-upgrade receipt of this revision')
-print(found[0])
+# Los directorios empiezan por su hora UTC: el último es el volcado que tomó la activación que se deshace.
+print(found[-1])
 PY
 )
 PRE_DUMP=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["dump"])' "$PRE_RECEIPT")

@@ -320,6 +320,25 @@ def test_upgrade_runbook_restore_counts_the_kept_hashes_before_its_first_write()
     assert "se niega antes de tocar nada" in _upgrade_section()
 
 
+def test_upgrade_runbook_restore_chooses_the_newest_receipt_of_the_revision():
+    # M1 of the tier-3 audit of 29-dic: with two receipts of the same revision (a first attempt
+    # rolled back and a new one) Medir and Restaurar took the oldest, the dump that lacks
+    # everything written while the previous release served again.  Each fresh activation takes
+    # its own dump before touching the database and a resume never repeats it, so the last of
+    # the list is the one of the activation being undone; the glob stays per revision.
+    section = _restore_section()
+    measuring = [block for block in _blocks(section) if "PRE_RECEIPT=" in block]
+    assert len(measuring) == 2
+    for block in measuring:
+        assert "glob.glob(f'/srv/jax-data/respaldo-oficina/pre-upgrade/*-{sys.argv[1]}/receipt.json')" in block
+        assert "print(found[-1])" in block and "found[0]" not in block
+    # The prose says which receipt and why; the oldest one is no longer named in the section.
+    prose = " ".join(section[:section.index("```bash")].split())
+    assert "Se importa el recibo **más reciente** de esa revisión" in prose
+    assert "el volcado que tomó esa activación justo antes de tocar la base" in prose
+    assert "más antiguo" not in _upgrade_section() and "oldest" not in _upgrade_section()
+
+
 
 def install(tmp_path, monkeypatch, platform_sha, *extra) -> dict:
     """Run the installer once against the disposable tree that the calls of a test share.
