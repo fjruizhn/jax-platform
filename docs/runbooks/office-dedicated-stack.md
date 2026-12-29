@@ -516,18 +516,20 @@ release que el diario nombra como destino, y ese es el nuevo: un reinicio o un
 arranque a mano correría su migrador y su API, que es la reanudación.
 Se reanuda con el mismo comando, que sigue desde los auxiliares sin publicar
 otra vez, o se rueda atrás con `--rollback`. En ninguno de los dos casos se
-toca el diario a mano. Una reanudación que se niega antes de detener nada
-imprime su causa y, en vez de la línea `RECOVERY_REQUIRED`, esta otra:
+toca el diario a mano. Mientras quede un diario de este release, toda
+negativa de la orden antes de detener nada imprime su causa y, en vez de la
+línea `RECOVERY_REQUIRED`, esta otra:
 `the Office services were stopped by the activation that was interrupted and its journal remains; this command refuses again the same way, so the way back is the same command with --rollback`.
-La activación interrumpida ya había detenido la Oficina y la misma orden se
-niega otra vez igual. La causa es una de tres: la selección no nombra el
-release del diario (una vuelta atrás la repuso al release anterior y falló
-después), el release revisado ya no tiene el resumen de la orden o el atestador
-lo rechaza, o el `--previous-manifest-sha256` de la orden no es el del release
-que estaba activo antes. Esta última imprime la causa y esa misma línea con
-el diario en cualquiera de los dos estados, `PRE_DDL` o `DDL_STARTED`, porque
-el diario solo existe desde el paso 8 de la activación, con la Oficina ya
-detenida. La vuelta atrás con otro digest imprime solo la causa.
+El diario solo existe desde el paso 8 de la activación, con la Oficina ya
+detenida por la activación interrumpida, y la misma orden se niega otra vez
+igual: la línea acompaña a la causa con el diario en `PRE_DDL` o en
+`DDL_STARTED`. La causa es una de tres: la selección no nombra el release del
+diario (una vuelta atrás la repuso al release anterior y falló después; solo
+ocurre con el diario en `DDL_STARTED`), la verificación o la atestación del
+release revisado lo rechaza (ya no tiene el resumen de la orden, o el
+atestador se niega), o el `--previous-manifest-sha256` de la orden no es el
+del release que estaba activo antes. La vuelta atrás, que ya es ese camino,
+imprime solo la causa.
 Un cerrojo que no se toma después de la parada (el de runtime, cuando un
 proceso que el lanzador arrancó sigue vivo y lo sujeta) o que no admite abrirse
 sale con la causa, la línea `RECOVERY_REQUIRED` y la de los servicios

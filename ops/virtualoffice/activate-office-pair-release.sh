@@ -230,10 +230,11 @@ trap 'exit 1' HUP INT TERM
 # this activation is at DDL_STARTED, and the way back, which is a rollback only while
 # a journal exists.  Before it FAIL is nothing_stopped_fail, which only the locks use:
 # a run that stopped nothing must not speak of stopped services.
-# A resume is the exception: its journal is at DDL_STARTED because the activation that was
-# interrupted had already stopped the Office, so every refusal of a resume before the stop
-# gate ends with RESUME_LINE instead, which names the way back.  The recovery line would
-# send the operator to rerun a command that refuses again the same way.
+# A run that finds a journal of this release and is not the rollback is the exception: the
+# Office was already stopped by the activation that was interrupted, at PRE_DDL as much as
+# at DDL_STARTED, so every refusal of such a run before the stop gate ends with RESUME_LINE
+# instead, which names the way back.  The recovery line would send the operator to rerun a
+# command that refuses again the same way.
 recovery_required() { echo "$1" >&2; echo "$RECOVERY_LINE" >&2; exit 1; }
 resume_refused() { echo "$RESUME_LINE" >&2; exit 1; }
 nothing_stopped_fail() {
@@ -661,6 +662,13 @@ if [[ -e $ROLLBACKING ]]; then
   transaction window-back "$ROOT" "$SELECTION" "$JOURNAL" "$TARGET" "$EXPECTED" || { echo 'the interrupted rollback could not take its journal back' >&2; exit 1; }
 fi
 journal_state=$(transaction inspect "$ROOT" "$SELECTION" "$JOURNAL" "$TARGET" "$EXPECTED") || { echo 'the activation journal cannot be read' >&2; exit 1; }
+# A journal exists only from step 8 on, after the stop: whenever one remains, the
+# Office was stopped by the interrupted activation, at PRE_DDL as much as at
+# DDL_STARTED, and --rollback is the way back from either.
+interrupted=0
+if [[ -n $journal_state && $rollback == 0 ]]; then
+  interrupted=1
+fi
 case $journal_state in
   OTHER:*)
     if [[ $rollback == 1 ]]; then
@@ -672,11 +680,10 @@ case $journal_state in
     fi
     exit 1 ;;
   PRE_DDL|DDL_STARTED)
-    # A journal exists only from step 8, which runs after the stop of step 6, so every refused
-    # forward resume (PRE_DDL or DDL_STARTED) names the way back: the Office was already
-    # stopped by the activation that was interrupted.  A rollback keeps the cause alone.
+    # Like every refusal of a run that finds a journal of this release (interrupted, above),
+    # this one names the way back at either state; a rollback keeps the cause alone.
     journal_predecessor_is || {
-      [[ $rollback == 0 ]] || exit 1
+      [[ $interrupted == 1 ]] || exit 1
       resume_refused
     } ;;
 esac
@@ -711,8 +718,9 @@ fi
 # fails for the release being abandoned must not hold the rollback back.
 release_refused() {  # $1 cause; empty when the attester's own stderr has said it
   [[ -z ${1-} ]] || echo "$1" >&2
-  # A fresh activation has stopped nothing; a resume finds the Office already stopped.
-  [[ $resume == 1 ]] || exit 1
+  # A fresh activation has stopped nothing; a run that finds a journal of this release,
+  # at PRE_DDL as much as at DDL_STARTED, finds the Office already stopped.
+  [[ $interrupted == 1 ]] || exit 1
   resume_refused
 }
 if [[ $rollback == 0 ]]; then

@@ -1265,6 +1265,63 @@ def test_a_resume_with_another_predecessor_digest_is_refused_before_stopping_any
     _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
 
 
+# Item 12 of the final wave: step 4 runs with the journal at PRE_DDL too, and the Office was
+# stopped by the activation that was interrupted at either state.  Every refusal of a command
+# that finds a journal of this release and is not the rollback names the way back; a rollback,
+# which is that way, keeps the cause alone.
+
+
+@requires_sudo
+def test_with_a_journal_at_pre_ddl_a_reviewed_release_that_changed_its_digest_is_refused_names_the_way_back_and_the_command_finishes_once_restored(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_KILL_AT="after_publish").returncode != 0
+    assert box.journal()["state"] == "PRE_DDL"
+    manifest = box.releases["b"].path / "pair-manifest.json"
+    reviewed = manifest.read_text(encoding="utf-8")
+    manifest.write_text(reviewed + " ", encoding="utf-8")
+    box.reset_calls()
+    refused = box.activate(timer_active=False)
+    assert refused.returncode == 1
+    assert refused.stderr.splitlines()[-2:] == ["unexpected manifest digest", RESUME_LINE]
+    assert box.calls() == [] and box.journal()["state"] == "PRE_DDL"
+    # The manifest as reviewed again: the same command finishes that activation.
+    manifest.write_text(reviewed, encoding="utf-8")
+    box.reset_calls()
+    finished = box.activate(timer_active=False)
+    assert finished.returncode == 0, finished.stderr
+    assert not box.journal_exists()
+
+
+@requires_sudo
+def test_with_a_journal_at_pre_ddl_a_refusing_attester_is_refused_names_the_way_back_and_the_command_finishes_once_it_answers(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_KILL_AT="after_publish").returncode != 0
+    assert box.journal()["state"] == "PRE_DDL"
+    attestor = box.root / "libexec" / "pair_artifact_readiness.py"
+    _script(attestor, REFUSING_ATTESTOR)
+    box.reset_calls()
+    refused = box.activate(timer_active=False)
+    assert refused.returncode == 1
+    # The attester's own line passes unfiltered; the line of the way back comes after it.
+    assert refused.stderr.splitlines()[-2:] == ["pair artifact readiness: simulated refusal", RESUME_LINE]
+    assert box.calls() == [] and box.journal()["state"] == "PRE_DDL"
+    # The attestor answers again: the same command finishes that activation.
+    _script(attestor, ATTESTOR)
+    box.reset_calls()
+    finished = box.activate(timer_active=False)
+    assert finished.returncode == 0, finished.stderr
+    assert not box.journal_exists()
+
+
+@requires_sudo
+def test_a_rollback_with_another_predecessor_digest_is_refused_before_stopping_anything_and_keeps_the_cause_alone(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    box.reset_calls()
+    refused = box.activate(extra=["--rollback", "--previous-manifest-sha256", "f" * 64], timer_active=False)
+    assert refused.returncode == 1
+    # The rollback is the way back itself: the cause alone says which digest to pass.
+    assert refused.stderr.splitlines()[-1] == ANOTHER_DIGEST and RESUME_LINE not in refused.stderr
+    assert box.calls() == [] and box.journal()["state"] == "DDL_STARTED"
+
+
 @requires_sudo
 def test_an_activation_lock_that_cannot_be_opened_refuses_with_the_protocol_of_a_run_that_stopped_nothing(box):
     # A directory of root with the right mode passes the owner and mode check and cannot be
