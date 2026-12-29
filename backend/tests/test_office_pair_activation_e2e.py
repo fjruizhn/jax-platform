@@ -11,7 +11,9 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -70,6 +72,7 @@ backend_pid() {
 }
 [[ $# -ge 1 ]] || exit 2
 cmd=$1
+if [[ $cmd == show && ${JAX_OFFICE_PAIR_TEST_SHOW_FAILS:-} == 1 ]]; then echo "simulated show failure: $*" >&2; exit 1; fi
 case $cmd in
   show)
     property= unit=
@@ -134,6 +137,8 @@ case $cmd in
     esac ;;
   enable)
     if [[ ${2:-} == --now ]]; then : > "$state/$3.active"; fi ;;
+  daemon-reload)
+    if [[ ${JAX_OFFICE_PAIR_TEST_DAEMON_RELOAD_FAILS:-} == 1 ]]; then echo 'simulated daemon-reload failure' >&2; exit 1; fi ;;
   disable)
     if [[ ${2:-} == --now ]]; then rm -f "$state/$3.active"; fi ;;
 esac
@@ -182,6 +187,8 @@ while [[ $# -gt 0 ]]; do
   esac
   shift
 done
+# With HOLD_SECONDS the call stays busy: the activator keeps its locks meanwhile.
+if [[ -n ${JAX_OFFICE_PAIR_TEST_HOLD_SECONDS:-} ]]; then sleep "$JAX_OFFICE_PAIR_TEST_HOLD_SECONDS"; fi
 if [[ ${JAX_OFFICE_PAIR_TEST_PAIR_INSTALL_FAILS:-} == 1 ]]; then
   # What the real installer prints: the refusal and, as its chained cause, the attestor's line.
   echo 'RuntimeError: staged pair differs from reviewed release' >&2
@@ -246,15 +253,22 @@ def _script(path: Path, body: str) -> None:
 
 
 def _photo() -> list[str]:
-    """Read-only, non-recursive photo of the real entries the activator could touch."""
+    """Read-only, non-recursive photo of the real entries the activator could touch.
+
+    An entry that cannot be read, or a pattern that matches nothing, fails the test by name.
+    """
+    matched = {pattern: sorted(glob.glob(pattern)) for pattern in PHOTO_PATTERNS}
+    for pattern, paths in matched.items():
+        if not paths:
+            pytest.fail(f"photo pattern matched nothing: {pattern}")
     lines: list[str] = []
-    entries = [*PHOTO_DIRS, *(path for pattern in PHOTO_PATTERNS for path in sorted(glob.glob(pattern)))]
-    for entry in entries:
+    for entry in [*PHOTO_DIRS, *(path for paths in matched.values() for path in paths)]:
         found = subprocess.run(["sudo", "-n", "find", entry, "-maxdepth", "1", "-printf", "%p %s %T@\n"],
                                capture_output=True, text=True, check=False)
-        if found.returncode != 0:
-            pytest.fail(f"photo entry unreadable: {entry}: {found.stderr.strip()}")
-        for line in sorted(found.stdout.splitlines()):
+        printed = sorted(found.stdout.splitlines())
+        if found.returncode != 0 or not printed:
+            pytest.fail(f"photo entry unreadable: {entry}: {found.stderr.strip() or 'find printed nothing'}")
+        for line in printed:
             if entry == "/opt/axioma-office-pair" and line.split(" ", 1)[0] == "/opt/axioma-office-pair/releases":
                 continue  # never written in test mode; its entries change with every staged release
             lines.append(line)
@@ -362,9 +376,12 @@ class Box:
             if present:
                 marker.touch()
 
-    def activate(self, *, extra=(), release="b", lineage="ok", skip_workers=True, timer_active=True, delivery_running=False,
-                 **env) -> subprocess.CompletedProcess:
-        """Run the activator as root against this tree with ``release`` as the target."""
+    def command(self, *, extra=(), release="b", lineage="ok", skip_workers=True, timer_active=True, delivery_running=False,
+               raw_env=None, **env) -> list[str]:
+        """Argv that runs the activator as root against this tree with ``release`` as the target.
+
+        ``raw_env`` carries variables whose names Python cannot spell, such as exported functions.
+        """
         target = self.releases[release]
         installed = self.releases["a"]
         self._write_lineage(target.path, *((installed.platform, installed.jax) if lineage == "ok" else ("9" * 40, "9" * 40)))
@@ -380,11 +397,16 @@ class Box:
         }
         command = ["sudo", "-n", "env", "JAX_OFFICE_PAIR_TEST_MODE=1", f"JAX_OFFICE_PAIR_TEST_CALLS={self.calls_log}",
                    *[f"{key}={value}" for key, value in hooks.items()], *[f"{key}={value}" for key, value in env.items()],
+                   *[f"{key}={value}" for key, value in (raw_env or {}).items()],
                    str(ACTIVATOR), "--root", str(self.root), "--release", str(target.path), "--source", str(self.source),
                    "--revision", target.platform, "--expected-jax-sha", target.jax, "--expected-manifest-sha256", target.digest,
                    "--previous-manifest-sha256", installed.digest, "--measured-grantee-host", "127.0.0.1",
                    *(["--skip-workers"] if skip_workers else []), *extra]
-        return subprocess.run(command, capture_output=True, text=True, check=False, timeout=120)
+        return command
+
+    def activate(self, **options) -> subprocess.CompletedProcess:
+        """Run the activator once; see ``command`` for the options."""
+        return subprocess.run(self.command(**options), capture_output=True, text=True, check=False, timeout=120)
 
     def calls(self) -> list[list[str]]:
         if not self.calls_log.exists():
@@ -432,7 +454,7 @@ def box(tmp_path: Path, request: pytest.FixtureRequest) -> Box:
     work = tmp_path / "work"
     work.mkdir()
     if not str(work.resolve()).startswith("/tmp/"):
-        pytest.skip("the activator accepts a test root only under /tmp")
+        pytest.fail(f"the activator accepts a test root only under /tmp, not {work}")
     request.addfinalizer(lambda: subprocess.run(["sudo", "-n", "rm", "-rf", "--", str(work)], capture_output=True, check=False))
     return Box(work)
 
@@ -492,7 +514,7 @@ def test_rollback_when_the_previous_migrator_rejects_the_schema_reports_restore_
     result = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1")
     assert result.returncode == 1 and "RESTORE_REQUIRED" in result.stderr and "pre-upgrade" in result.stderr
     assert not box.started("axioma-office-backend.service")
-    assert not box.journal_exists() and list(box.root.glob("activation-journal.rolled-back-*.json"))
+    assert box.journal()["state"] == "DDL_STARTED" and not list(box.root.glob("activation-journal.rolled-back-*.json"))
 
 
 @requires_sudo
@@ -501,6 +523,7 @@ def test_rollback_when_the_previous_provisioner_rejects_the_privileges_reports_r
     result = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_PROVISION_FAILS="1")
     assert result.returncode == 1 and "RESTORE_REQUIRED" in result.stderr
     assert not box.started("axioma-office-backend.service")
+    assert box.journal()["state"] == "DDL_STARTED"
 
 
 @requires_sudo
@@ -534,7 +557,8 @@ def test_activation_scrubs_the_environment(box):
 def test_failed_base_install_keeps_the_journal_and_names_the_cause(box):
     result = box.activate(JAX_OFFICE_PAIR_TEST_BASE_INSTALL_FAILS="1")
     assert result.returncode == 1 and "RECOVERY_REQUIRED" in result.stderr
-    assert "simulated base install failure" in result.stderr and "upgrade" in result.stderr
+    assert "simulated base install failure" in result.stderr
+    assert f"base runtime upgrade failed: phase=upgrade revision={'b' * 40} exit=1" in result.stderr
     assert box.journal()["state"] == "DDL_STARTED"
     assert not box.started("axioma-office-backend.service")
     assert not any("provision-db-runtime.sh" in " ".join(c) for c in box.calls())
@@ -556,6 +580,11 @@ def test_every_call_to_the_unit_manager_goes_through_one_variable():
     assert [line for line in code if "systemctl" in line] == ["SYSTEMCTL=/usr/bin/systemctl"]
 
 # Beyond the brief: paths its eleven tests do not reach.
+
+def _rollbacking(box: Box) -> Path:
+    """Where a rollback keeps its journal while a unit has to be started."""
+    return box.root / "activation-journal.rollbacking.json"
+
 
 def _verbs(box: Box) -> list[str]:
     """Every call of the fake unit manager that changes state, as ``verb [unit]``, in order."""
@@ -586,6 +615,7 @@ def test_rollback_after_the_migration_committed_restores_release_and_helpers_and
     assert box.selection()["jax_platform_revision"] == "a" * 40
     assert os.readlink(box.root / "current") == f"releases/{box.releases['a'].path.name}"
     assert not box.journal_exists() and len(list(box.root.glob("activation-journal.rolled-back-*.json"))) == 1
+    assert not _rollbacking(box).exists()
     assert {name: (helpers / name).read_text(encoding="utf-8") for name in watched} == before
     assert unit.read_text(encoding="utf-8") == before_unit
     # Declared harmless in the activator: the two files this release adds outlive a rollback.
@@ -636,6 +666,8 @@ def test_a_failed_timer_preflight_leaves_a_warning_and_the_activation_succeeds(b
     assert result.returncode == 0, result.stderr
     assert "WARNING: delivery timer left disabled; rerun enable-office-delivery-timer.sh after fixing its preflight" in result.stderr
     assert not (box.state / "axioma-office-delivery.timer.active").exists()
+    # The record of the stop outlives the warning: the next activation tries the timer again.
+    assert (box.root / "activation-timer.was-active").exists()
 
 
 @requires_sudo
@@ -694,6 +726,8 @@ def test_rollback_after_the_workers_were_replaced_restores_the_previous_worker_r
 def test_a_unit_that_does_not_stop_cleanly_refuses_before_starting_anything(box):
     result = box.activate(JAX_OFFICE_PAIR_TEST_STOP_REFUSED="axioma-office-backend.service")
     assert result.returncode == 1 and "service did not stop cleanly: axioma-office-backend.service" in result.stderr
+    # No journal exists yet: the way back is this same command, not a rollback.
+    assert "the Office services are stopped; rerun this command\n" in result.stderr and "--rollback" not in result.stderr
     assert not box.started("axioma-office-migrate.service") and not box.journal_exists()
     assert "stop axioma-office-migrate.service" not in _verbs(box)
 
@@ -713,8 +747,8 @@ def test_children_of_the_activator_inherit_no_hostile_environment(box):
     result = box.activate(PATH="/attacker", BASH_ENV=str(bash_env), LD_PRELOAD="/attacker.so", PYTHONPATH="/attacker",
                           PYTHONHOME="/attacker")
     assert result.returncode == 0, result.stderr
-    # Only the activator's own shell reads BASH_ENV, before it can scrub; no child does.
-    assert sourced.read_text(encoding="utf-8").splitlines() == [str(ACTIVATOR)]
+    # Privileged bash reads no BASH_ENV: neither the activator's own shell nor a child ever sources it.
+    assert not sourced.exists()
     environment = box.children_environment()
     assert {"systemctl", "health", "provisioner", "backup", "pair-install", "base-install"} <= {seen[0] for seen in environment}
     assert all(seen[1:4] == ("", "", "") and seen[4] == CLEAN_PATH for seen in environment)
@@ -753,3 +787,245 @@ def test_the_test_hooks_are_refused_for_a_tree_outside_tmp(box):
     result = box.activate(extra=["--root", "/home"])
     assert result.returncode == 2 and "test root rejected" in result.stderr
     assert box.calls() == [] and box.selection()["jax_platform_revision"] == "a" * 40
+
+
+# Fix round 1: the controller's rulings of 29-dic on 3878d305.
+
+
+def _assert_rollback_completed(box: Box, result: subprocess.CompletedProcess) -> None:
+    """The end of a rollback whose activation had the mail timer on.  Runs after the first pass
+    ``timer_active=False``: that run already stopped the timer, and the harness would otherwise
+    switch it back on as if no run had ever stopped it."""
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.splitlines() == [f"Office pair rolled back to {box.releases['a'].path.resolve()}"]
+    assert box.selection()["jax_platform_revision"] == "a" * 40
+    kept = list(box.root.glob("activation-journal.rolled-back-*.json"))
+    assert len(kept) == 1 and re.fullmatch(r"activation-journal\.rolled-back-\d{8}T\d{6}Z\.json", kept[0].name)
+    assert json.loads(kept[0].read_text(encoding="utf-8"))["state"] == "DDL_STARTED"
+    assert not box.journal_exists() and not _rollbacking(box).exists()
+    assert box.started("axioma-office-backend.service")
+    # The mail timer was on before the activation being undone, and its first stop may belong to an earlier run.
+    assert (box.state / "axioma-office-delivery.timer.active").exists()
+    assert not (box.root / "activation-timer.was-active").exists()
+
+
+def test_the_script_is_privileged_bash_and_ends_with_a_single_newline():
+    script = ACTIVATOR.read_text(encoding="utf-8")
+    assert script.splitlines()[0] == "#!/bin/bash -p"
+    assert script.endswith("\n") and not script.endswith("\n\n") and "```" not in script
+
+
+@requires_sudo
+def test_a_second_activation_gives_up_on_the_exclusive_activation_lock_before_stopping_anything(box):
+    # The first activation stays busy in its pair installer: it holds the activation lock meanwhile.
+    holder = subprocess.Popen(box.command(JAX_OFFICE_PAIR_TEST_HOLD_SECONDS="4"), stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    shared_log = box.calls_log
+    own_log = box.work / "calls-locked.log"
+    try:
+        deadline = time.monotonic() + 20
+        while not any("axioma-office-pair-install" in " ".join(call) for call in box.calls()):
+            assert holder.poll() is None and time.monotonic() < deadline, "the holder never reached its pair installer"
+            time.sleep(0.05)
+        box.calls_log = own_log
+        refused = box.activate(JAX_OFFICE_PAIR_TEST_LOCK_SECONDS="1")
+        assert holder.poll() is None and not box.journal_exists()
+    finally:
+        box.calls_log = shared_log
+        _, holder_error = holder.communicate(timeout=60)
+    assert refused.returncode == 1 and "activation lock timeout" in refused.stderr
+    assert not own_log.exists()
+    # The lock dies with its holder: the first activation ran to its end.
+    assert holder.returncode == 0, holder_error
+    assert box.selection()["jax_platform_revision"] == "b" * 40
+    # The hook takes a number of seconds and nothing else.
+    assert box.activate(JAX_OFFICE_PAIR_TEST_LOCK_SECONDS="abc").returncode == 2
+
+
+@requires_sudo
+def test_the_base_install_failure_line_precedes_the_recovery_line(box):
+    result = box.activate(JAX_OFFICE_PAIR_TEST_BASE_INSTALL_FAILS="1")
+    stderr = result.stderr.splitlines()
+    line = f"base runtime upgrade failed: phase=upgrade revision={'b' * 40} exit=1"
+    assert stderr.index(line) < next(position for position, text in enumerate(stderr) if text.startswith("RECOVERY_REQUIRED"))
+
+
+@requires_sudo
+def test_repeating_a_rollback_after_restore_required_completes_it(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    refused = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1", timer_active=False)
+    assert refused.returncode == 1 and not _rollbacking(box).exists()
+    # What the operator does once the dump is back: the same rollback, with healthy tools.
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_a_failure_right_after_the_previous_migration_leaves_the_journal_and_a_repeat_completes(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    box.reset_calls()
+    failed = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_DAEMON_RELOAD_FAILS="1", timer_active=False)
+    assert failed.returncode == 1 and "the unit manager could not reload the restored units" in failed.stderr
+    assert box.journal()["state"] == "DDL_STARTED" and not _rollbacking(box).exists()
+    assert not list(box.root.glob("activation-journal.rolled-back-*.json"))
+    assert not box.started("axioma-office-backend.service")
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_a_failure_starting_the_previous_backend_puts_the_journal_back_and_a_repeat_completes(box):
+    # Inside the second window the journal is set aside; the exit trap returns it.
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    failed = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_SWITCH_PID="1", timer_active=False)
+    assert failed.returncode == 1 and "web service did not become healthy" in failed.stderr
+    assert box.journal()["state"] == "DDL_STARTED" and not _rollbacking(box).exists()
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_death_during_the_previous_migration_refuses_a_forward_activation_until_the_rollback_is_repeated(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    killed = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_KILL_AT="during_previous_migration", timer_active=False)
+    assert killed.returncode != 0
+    assert _rollbacking(box).exists() and not box.journal_exists()
+    box.reset_calls()
+    refused = box.activate()
+    assert refused.returncode == 1 and "a rollback was interrupted; rerun with --rollback" in refused.stderr
+    assert box.calls() == [] and _rollbacking(box).exists()
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_the_unit_manager_not_answering_follows_the_protocol_of_a_failed_stop(box):
+    box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1")
+    box.reset_calls()
+    result = box.activate(JAX_OFFICE_PAIR_TEST_SHOW_FAILS="1")
+    assert result.returncode == 1 and "cannot read ActiveState of axioma-office-delivery.timer" in result.stderr
+    assert "RECOVERY_REQUIRED" in result.stderr and "pass --rollback" in result.stderr
+    assert box.journal()["state"] == "DDL_STARTED" and not box.started("axioma-office-backend.service")
+
+
+@requires_sudo
+def test_a_runtime_env_without_an_assignment_with_a_repeated_key_or_with_a_key_that_is_not_a_name_is_refused_before_stopping_anything(box):
+    # The launcher refuses all three; the activator refuses them before anything is stopped.
+    runtime_env = box.root / "runtime.env"
+    for body in ("OFFICE_BACKEND_BIND=127.0.0.1\nno assignment here\n",
+                 "OFFICE_BACKEND_PORT=8081\nOFFICE_BACKEND_BIND=127.0.0.1\nOFFICE_BACKEND_PORT=8081\n",
+                 "office_backend_bind=127.0.0.1\nOFFICE_BACKEND_PORT=8081\n"):
+        runtime_env.write_text(body, encoding="utf-8")
+        box.reset_calls()
+        result = box.activate()
+        assert result.returncode == 1 and "runtime environment" in result.stderr, result.stderr
+        assert not box.stopped_anything() and not box.journal_exists()
+
+
+@requires_sudo
+def test_the_receipt_line_names_the_oldest_receipt_of_the_revision(box):
+    pre_upgrade = box.root / "respaldo-oficina" / "pre-upgrade"
+    oldest = pre_upgrade / "20260101T000000Z-bbbbbbbb"
+    (oldest / "receipt.json").parent.mkdir(parents=True)
+    (oldest / "receipt.json").write_text("{}\n", encoding="utf-8")
+    result = box.activate()
+    assert result.returncode == 0, result.stderr
+    assert len(list(pre_upgrade.glob("*-bbbbbbbb"))) == 2
+    assert result.stdout.splitlines()[1:] == [f"Office pre-upgrade backup receipt: {oldest.resolve()}/receipt.json"]
+
+
+@requires_sudo
+def test_an_exported_function_shadowing_a_bare_command_does_not_change_the_activation(box):
+    marker = box.work / "shadowed"
+    shadowed = '() { : >> "%s"; exit 99; }' % marker
+    exported = {f"BASH_FUNC_{name}%%": shadowed for name in ("stat", "sha256sum", "tar", "find", "sync")}
+    result = box.activate(raw_env=exported)
+    assert result.returncode == 0 and "Office pair activated" in result.stdout, result.stderr
+    assert not marker.exists() and box.selection()["jax_platform_revision"] == "b" * 40
+
+
+@requires_sudo
+def test_rollback_does_not_attest_the_release_it_abandons(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    manifest = box.releases["b"].path / "pair-manifest.json"
+    manifest.write_text(manifest.read_text(encoding="utf-8") + " ", encoding="utf-8")
+    forward = box.activate()
+    assert forward.returncode == 1 and "unexpected manifest digest" in forward.stderr
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_a_rollback_whose_command_line_names_another_release_is_refused_before_stopping_anything(box):
+    # Without step 4 the rollback is bound by the journal alone: the command line must repeat its target.
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    box.reset_calls()
+    result = box.activate(extra=["--rollback"], release="c")
+    assert result.returncode == 1 and "the journal belongs to another release" in result.stderr
+    assert box.calls() == [] and box.journal()["state"] == "DDL_STARTED"
+
+
+@requires_sudo
+def test_a_rollback_with_both_journals_present_refuses_and_leaves_them(box):
+    # No step of the activator writes both names at once: with both there, nobody can say which is current.
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    box.reset_calls()
+    journal = box.root / "activation-journal.json"
+    _rollbacking(box).write_bytes(journal.read_bytes())
+    result = box.activate(extra=["--rollback"])
+    assert result.returncode == 1 and "both exist" in result.stderr
+    assert box.calls() == [] and journal.exists() and _rollbacking(box).exists()
+
+
+# The mail timer across runs: the run that stops it is not always the run that finishes.
+
+@requires_sudo
+def test_the_run_that_finishes_an_interrupted_activation_puts_back_the_timer_its_first_run_stopped(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    assert not (box.state / "axioma-office-delivery.timer.active").exists()
+    assert box.activate(timer_active=False).returncode == 0
+    assert (box.state / "axioma-office-delivery.timer.active").exists()
+    assert not (box.root / "activation-timer.was-active").exists()
+
+
+@requires_sudo
+def test_a_timer_that_was_not_active_is_not_switched_on_by_an_activation_interrupted_or_not(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1", timer_active=False).returncode == 1
+    result = box.activate(timer_active=False)
+    assert result.returncode == 0, result.stderr
+    assert not (box.state / "axioma-office-delivery.timer.active").exists()
+    assert not (box.root / "activation-timer.was-active").exists()
+
+
+@requires_sudo
+def test_a_signal_inside_the_second_window_leaves_the_journal_in_its_place_and_a_repeat_completes(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    # With the API silent the window stays open for the whole health deadline of its start.
+    rollback = subprocess.Popen(box.command(extra=["--rollback"], timer_active=False, JAX_OFFICE_PAIR_TEST_HEALTH_DOWN="1"),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 20
+        while not box.started("axioma-office-backend.service"):
+            assert rollback.poll() is None and time.monotonic() < deadline, "the rollback never opened its second window"
+            time.sleep(0.05)
+        # Inside the window, and only there, the journal is set aside: it is what lets the launcher start the previous API.
+        assert _rollbacking(box).exists() and not box.journal_exists()
+        rollback.send_signal(signal.SIGTERM)
+        _, error = rollback.communicate(timeout=30)
+    finally:
+        if rollback.poll() is None:
+            rollback.kill()
+            rollback.communicate(timeout=30)
+    assert rollback.returncode != 0, error
+    assert box.journal()["state"] == "DDL_STARTED" and not _rollbacking(box).exists()
+    box.reset_calls()
+    _assert_rollback_completed(box, box.activate(extra=["--rollback"], timer_active=False))
+
+
+@requires_sudo
+def test_a_pre_ddl_rollback_whose_previous_api_does_not_answer_says_that_no_rerun_of_this_script_repairs_it(box):
+    assert box.activate(JAX_OFFICE_PAIR_TEST_KILL_AT="after_publish").returncode != 0
+    result = box.activate(extra=["--rollback"], JAX_OFFICE_PAIR_TEST_SWITCH_PID="1", timer_active=False)
+    assert result.returncode == 1 and "web service did not become healthy" in result.stderr
+    # Its journal is gone and the previous release is selected: neither rerun of this script starts anything.
+    assert "the previous release is selected again and no journal remains: finish by hand from the runbook" in result.stderr
+    assert "--rollback" not in result.stderr and "RECOVERY_REQUIRED" not in result.stderr
+    assert not box.journal_exists() and box.selection()["jax_platform_revision"] == "a" * 40
