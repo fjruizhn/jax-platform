@@ -566,6 +566,10 @@ def test_failed_base_install_keeps_the_journal_and_names_the_cause(box):
 
 @requires_sudo
 def test_activation_and_rollback_in_test_mode_leave_the_real_office_untouched(box):
+    # A runner with passwordless sudo but no Office (the CI corridor) has nothing to photograph.
+    # Where the real Office lives the selection exists and the photo below stays strict.
+    if not REAL_SELECTION.exists():
+        pytest.skip("not an Office host: there is no real Office to photograph")
     before = _photo()
     assert box.activate(JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
     middle = _photo()
