@@ -124,7 +124,9 @@ def test_upgrade_runbook_names_only_flags_the_activator_accepts_and_only_lines_i
                  # Final review wave: the one line of every refused resume, with or without a rollback before it.
                  "the Office services were stopped by the activation that was interrupted and its journal remains; "
                  "this command refuses again the same way, so the way back is the same command with --rollback",
-                 "nothing was stopped by this run"):
+                 "nothing was stopped by this run",
+                 # Item 14: the rollback whose previous API does not answer, and a journal the script cannot read.
+                 "the previous release could not be started", "the activation journal cannot be read"):
         assert line in section, line
         assert line in script, line
     refused = "installed Office database files differ from the target release; the database phase is required first"

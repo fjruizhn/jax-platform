@@ -244,9 +244,10 @@ orden, y los siguientes usan variables que fijan los anteriores: `SHA`,
 `SOURCE` y `MEASURED_HOST` (punto 1), `JAX_SHA`, `PAIR_MANIFEST_SHA256` y
 `PREVIOUS_MANIFEST_SHA256` (punto 2) y `WHEELHOUSE` (punto 5). En una terminal
 nueva, antes de seguir: repetir el punto 1 desde `SHA=` (crea otro `SOURCE`
-con el mismo árbol), volver a pegar el bloque que mide los digests del punto
-2 y el primero del punto 5, y después el bloque que toque. Ese bloque de los
-digests ya sabe elegir: mientras exista
+con el mismo árbol; hace `git fetch`, así que necesita red), volver a pegar
+el bloque que mide los digests del punto 2 y el primero del punto 5, y
+después el bloque que toque. Ese bloque de los digests ya sabe elegir:
+mientras exista
 `/opt/axioma-office-pair/activation-journal.json`, el digest anterior
 (`PREVIOUS_MANIFEST_SHA256`) sale del diario de esa activación, porque la
 selección viva ya nombra el destino; sin diario, de la selección viva. Los
@@ -255,6 +256,12 @@ diario dice qué fijar. Cada bloque empieza por `set -euo pipefail`: el primer
 paso que falla imprime su causa y corta el bloque (en una terminal interactiva
 la cierra), así que cada bloque se puede volver a pegar solo; Restaurar,
 pegado solo sin hashes guardados, se niega antes de tocar nada.
+
+Sin red, el punto 1 no se puede repetir: sirve el directorio
+`/var/tmp/office-reviewed.*` de la primera vez. Fijar `SOURCE` con su ruta
+—si hay más de uno, el que pase la comprobación siguiente— y comprobar que
+sigue en `SHA`: `sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" rev-parse HEAD`
+tiene que imprimir exactamente `SHA`. `MEASURED_HOST` se mide como en el punto 1.
 
 **1 · Requisitos.** `SHA` es el commit nuevo con CI verde y veredicto Sol sobre
 ese mismo SHA. `SOURCE` se prepara como en la §1 y además se extrae su árbol:
@@ -535,8 +542,8 @@ arranque a mano correría su migrador y su API, que es la reanudación.
 Se reanuda con el mismo comando, que sigue desde los auxiliares sin publicar
 otra vez, o se rueda atrás con `--rollback`. En ninguno de los dos casos se
 toca el diario a mano. Mientras quede un diario de este release, toda
-negativa de la orden antes de detener nada imprime su causa y, en vez de la
-línea `RECOVERY_REQUIRED`, esta otra:
+negativa de la orden desde que el guion lee el diario, y antes de detener
+nada, imprime su causa y, en vez de la línea `RECOVERY_REQUIRED`, esta otra:
 `the Office services were stopped by the activation that was interrupted and its journal remains; this command refuses again the same way, so the way back is the same command with --rollback`.
 El diario solo existe desde el paso 8 de la activación, con la Oficina ya
 detenida por la activación interrumpida, y la misma orden se niega otra vez
@@ -547,12 +554,27 @@ ocurre con el diario en `DDL_STARTED`), la verificación o la atestación del
 release revisado lo rechaza (ya no tiene el resumen de la orden, o el
 atestador se niega), o el `--previous-manifest-sha256` de la orden no es el
 del release que estaba activo antes. La vuelta atrás, que ya es ese camino,
-imprime solo la causa.
+imprime solo la causa. Las negativas de antes de esa lectura no llevan esa
+línea, porque el guion todavía no sabe de qué release es el diario: son las
+de los pasos 1 y 2 (una herramienta ausente o insegura, un `runtime.env` que
+no pasa, el cerrojo de activación, que sale con `nothing was stopped by this run`)
+y las primeras del paso 3 (`a rollback was interrupted; rerun with --rollback`,
+que ya nombra su propia vuelta, y `the activation journal cannot be read`).
 Un cerrojo que no se toma después de la parada (el de runtime, cuando un
 proceso que el lanzador arrancó sigue vivo y lo sujeta) o que no admite abrirse
 sale con la causa y la de los servicios detenidos, como toda falla desde la
 parada; la línea `RECOVERY_REQUIRED` solo la imprime con el diario en
 `DDL_STARTED`. Antes de la parada sale con `nothing was stopped by this run`.
+
+**Detenida sin diario.** En una activación fresca hay un trecho sin diario
+entre la primera parada y el paso 8: las paradas de las unidades y el cerrojo
+de runtime. Allí un fallo deja la Oficina detenida sin diario e imprime la
+causa y `the Office services are stopped; rerun this command`, sin
+`--rollback`, porque todavía no hay diario. Repetir la misma orden es lo
+correcto: es otra activación desde el principio, que toma otro respaldo. Si
+siguiera negándose, nada de la migración corrió y la selección sigue
+nombrando el release que estaba activo: la receta manual de «El callejón sin
+diario» aplica igual, porque exige que no exista diario.
 
 **El callejón sin diario** (`after_recover_fail`). Solo llega en una vuelta
 atrás de una activación interrumpida antes de que arrancara la migración nueva
@@ -598,7 +620,14 @@ imprime `RESTORE_REQUIRED: the previous release cannot run on the migrated schem
 y hasta tres líneas `pre-upgrade backup receipt: <ruta>`. Deja las unidades
 detenidas, la selección y `current` ya en el release anterior y el diario en su
 sitio: nada arranca hasta que el diario se aparte, y eso solo lo hace el
-comando con `--rollback`. Si la causa fue `the helper snapshot of the previous release fails its digest`
+comando con `--rollback`. Hay una tercera causa que no imprime esa línea: que
+en la vuelta atrás la API del release anterior no arranque o no conteste
+(`the previous release could not be started`). Deja el mismo estado de fallo
+cerrado (la selección y `current` ya en el release anterior, el diario en su
+sitio, la API anterior sin responder), y la salida es la misma: la
+restauración de abajo, con el GO de Fernando en ese momento. Repetir la orden
+sin `--rollback` se niega, porque la selección ya nombra el release anterior;
+con `--rollback` vuelve a intentar arrancar esa API sobre la base migrada. Si la causa fue `the helper snapshot of the previous release fails its digest`
 o `the helper snapshot could not be restored`, restaurar el volcado no lo
 repara: parar y escalar a la sesión con la ventana de Fernando.
 
