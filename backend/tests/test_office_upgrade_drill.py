@@ -266,8 +266,8 @@ class PublishedPort:
             with connection:
                 try:
                     connection.sendall(self.greeting)
-                except OSError:
-                    pass  # the probe closed early
+                except OSError:  # fail-soft: the probe closed early
+                    pass
 
     def close(self):
         self._socket.close()
@@ -523,7 +523,8 @@ def test_refusals_before_the_first_migrator_leave_nothing_behind(rig, capsys, mo
     docker.import_fails = False
     docker.ready = False
     monkeypatch.setattr(rig.module, "START_TIMEOUT", 0)
-    refused(f"{name} did not become ready within 0 seconds")
+    # The timeout names the last cause, so that nobody has to look for it by hand.
+    refused(f"{name} did not become ready within 0 seconds; last error: readiness of {name}: docker exited 1")
     assert ["rm", "-f", name] in docker.calls()
     # A published port that answers with something else.
     docker.forget()
@@ -596,7 +597,7 @@ def test_sigterm_with_a_blocked_migrator_removes_the_container_and_fails(rig):
             if group is not None:
                 try:
                     os.killpg(group, signal.SIGKILL)
-                except ProcessLookupError:
+                except ProcessLookupError:  # fail-soft: that process group was already gone
                     pass
         process.wait()
     assert process.returncode == 1

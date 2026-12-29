@@ -190,14 +190,16 @@ def answers_from_host(port: int) -> None:
 
 def wait_ready(name: str) -> None:
     deadline = time.monotonic() + START_TIMEOUT
+    last = ''
     while True:
         try:
             if sql(name, 'SELECT 1', f'readiness of {name}').strip() == '1':
                 return
-        except DrillError:
-            pass
+        except DrillError as error:
+            # Kept, never swallowed: the timeout names it.  The readiness probe quotes no stderr.
+            last = str(error)
         if time.monotonic() >= deadline:
-            raise DrillError(f'{name} did not become ready within {START_TIMEOUT} seconds')
+            raise DrillError(f'{name} did not become ready within {START_TIMEOUT} seconds; last error: {last}')
         time.sleep(POLL_SECONDS)
 
 
@@ -205,8 +207,8 @@ def remove(name: str) -> None:
     """Force the container away; the proof is that docker lists no container of that name."""
     try:
         run_docker(['rm', '-f', name], what=f'removal of {name}')
-    except DrillError:
-        pass  # "No such container" is fine; the listing below is what counts
+    except DrillError:  # fail-soft: "No such container" is fine; the listing below is what counts
+        pass
     # The name filter is a regular expression over a name docker stores with a
     # leading slash, so the names it selects are compared, not an anchored pattern.
     listed = run_docker(['ps', '-a', '--filter', f'name={name}', '--format', '{{.Names}}'],
@@ -403,7 +405,7 @@ def run(argv=None) -> int:
         return refuse(str(error))
     except Interrupted as error:
         return refuse(f'interrupted by {error.name}')
-    except Exception as error:
+    except Exception as error:  # fail-soft: the command line contract is one refusal line, never a traceback
         # Only the type: a message can carry a path or data, and a traceback both.
         return refuse(f'unexpected error ({type(error).__name__})')
     sys.stdout.write(json.dumps(verdict, separators=(',', ':')) + '\n')

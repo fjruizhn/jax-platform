@@ -206,14 +206,17 @@ def restore_test(data: bytes, image: str = IMAGE) -> dict[str, int]:
 
 def wait_ready(name: str) -> None:
     deadline = time.monotonic() + START_TIMEOUT
+    last = ''
     while True:
         try:
             if restore_admin(name, 'SELECT 1').strip() == '1':
                 return
-        except BackupError:
-            pass
+        except BackupError as error:
+            # Kept, never swallowed: the timeout names it.  run_docker quotes no stderr.
+            last = str(error)
         if time.monotonic() >= deadline:
-            raise BackupError(f'restore test failed: {name} did not become ready within {START_TIMEOUT} seconds')
+            raise BackupError(f'restore test failed: {name} did not become ready within {START_TIMEOUT} seconds; '
+                              f'last error: {last}')
         time.sleep(POLL_SECONDS)
 
 
@@ -221,8 +224,8 @@ def remove(name: str) -> None:
     """Force the container away; the proof is that docker lists no container of that name."""
     try:
         run_docker(['rm', '-f', name], what=f'restore test failed (removal of {name})')
-    except BackupError:
-        pass  # "No such container" is fine; the listing below is what counts
+    except BackupError:  # fail-soft: "No such container" is fine; the listing below is what counts
+        pass
     # The name filter is a regular expression over a name docker stores with a
     # leading slash, so the names it selects are compared, not an anchored pattern.
     listed = run_docker(['ps', '-a', '--filter', f'name={name}', '--format', '{{.Names}}'],
@@ -448,7 +451,7 @@ def run(argv=None) -> int:
         return refuse(str(error))
     except Interrupted as error:
         return refuse(f'interrupted by {error.name}')
-    except Exception as error:
+    except Exception as error:  # fail-soft: the command line contract is one refusal line, never a traceback
         # Only the type: a message can carry a path or data, and a traceback both.
         return refuse(f'unexpected error ({type(error).__name__})')
 

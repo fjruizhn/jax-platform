@@ -75,7 +75,10 @@ if command == "exec":
             leave(1, err=b"ERROR 1064 (42000) at line 3 in file: '<stdin>': near 'KABOOM'\n")
         leave(0)
     if sql.strip() == "SELECT 1":
-        leave(0, b"1\n")
+        # What the server of a restore container answers while it is starting: nothing.
+        if config["ready"]:
+            leave(0, b"1\n")
+        leave(1, err=b"can't connect to server\n")
     if "@@server_id" in sql:
         # The identity probe opens a backup run: the live counts start over.
         state["live_counts"] = 0
@@ -127,6 +130,7 @@ class FakeDocker:
     import_seconds = 0
     leftover_after_rm = False
     existing_containers = ()
+    ready = True
 
     def __init__(self, path: Path):
         self._path = path
@@ -145,6 +149,7 @@ class FakeDocker:
             "live_after": self.live_after, "restored": self.restored, "server_id": self.server_id,
             "import_fails": self.import_fails, "import_seconds": self.import_seconds,
             "leftover_after_rm": self.leftover_after_rm, "existing_containers": list(self.existing_containers),
+            "ready": self.ready,
         }), encoding="utf-8")
 
     def install(self):
@@ -223,6 +228,16 @@ def test_restore_requires_every_count_within_live_bounds(rig):
 def test_restore_container_is_removed_even_when_import_fails(rig):
     rig.fake.import_fails = True
     with pytest.raises(rig.module.BackupError, match="restore test failed"):
+        rig.module.restore_test(b"-- Dump completed on x\n")
+    assert any("rm" in c and "-f" in c for c in rig.fake.calls())
+
+
+def test_restore_test_that_never_gets_ready_names_its_last_error(rig, monkeypatch):
+    # A timeout without the last cause sent the operator to look for it by hand.
+    rig.fake.ready = False
+    monkeypatch.setattr(rig.module, "START_TIMEOUT", 0)
+    with pytest.raises(rig.module.BackupError, match=r"restore test failed: axioma-office-restore-test-\d+-\d+ did not become ready within 0 seconds; "
+                                                     r"last error: restore test failed \(query on axioma-office-restore-test-\d+-\d+\): docker exited 1$"):
         rig.module.restore_test(b"-- Dump completed on x\n")
     assert any("rm" in c and "-f" in c for c in rig.fake.calls())
 
@@ -351,7 +366,7 @@ def test_sigterm_during_the_restore_test_still_removes_the_container(rig, tmp_pa
         # The sleeping fake docker belongs to that process group.
         try:
             os.killpg(process.pid, signal.SIGKILL)
-        except ProcessLookupError:
+        except ProcessLookupError:  # fail-soft: that process group was already gone
             pass
         process.wait()
     assert process.returncode != 0
