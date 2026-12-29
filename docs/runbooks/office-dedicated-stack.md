@@ -245,11 +245,16 @@ orden, y los siguientes usan variables que fijan los anteriores: `SHA`,
 `PREVIOUS_MANIFEST_SHA256` (punto 2) y `WHEELHOUSE` (punto 5). En una terminal
 nueva, antes de seguir: repetir el punto 1 desde `SHA=` (crea otro `SOURCE`
 con el mismo árbol), volver a pegar el bloque que mide los digests del punto
-2 y el primero del punto 5, y después el bloque que toque. Los bloques de la restauración
-re-miden solos lo que necesitan; el callejón sin diario dice qué fijar. Cada
-bloque empieza por `set -euo pipefail`: el primer paso que falla imprime su
-causa y corta el bloque (en una terminal interactiva la cierra), así que cada
-bloque se puede volver a pegar solo.
+2 y el primero del punto 5, y después el bloque que toque. Ese bloque de los
+digests ya sabe elegir: mientras exista
+`/opt/axioma-office-pair/activation-journal.json`, el digest anterior
+(`PREVIOUS_MANIFEST_SHA256`) sale del diario de esa activación, porque la
+selección viva ya nombra el destino; sin diario, de la selección viva. Los
+bloques de la restauración re-miden solos lo que necesitan; el callejón sin
+diario dice qué fijar. Cada bloque empieza por `set -euo pipefail`: el primer
+paso que falla imprime su causa y corta el bloque (en una terminal interactiva
+la cierra), así que cada bloque se puede volver a pegar solo; Restaurar,
+pegado solo sin hashes guardados, se niega antes de tocar nada.
 
 **1 · Requisitos.** `SHA` es el commit nuevo con CI verde y veredicto Sol sobre
 ese mismo SHA. `SOURCE` se prepara como en la §1 y además se extrae su árbol:
@@ -296,8 +301,18 @@ ADOPTED=$(sudo find /opt/jax-platform-pair/releases -mindepth 1 -maxdepth 1 -typ
 JAX_SHA=${BASH_REMATCH[1]}
 PAIR_MANIFEST_SHA256=$(sudo sha256sum "/opt/jax-platform-pair/releases/$ADOPTED/pair-manifest.json" | cut -d' ' -f1)
 test "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["jax_revision"])' "/opt/jax-platform-pair/releases/$ADOPTED/pair-manifest.json")" = "$JAX_SHA" || { echo "the manifest of the adopted pair names another JAX revision than its directory: $ADOPTED" >&2; exit 1; }
-PREVIOUS_MANIFEST_SHA256=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' /etc/axioma-office/platform-pair-selection.json)
-test "$(sudo sha256sum /opt/axioma-office-pair/current/pair-manifest.json | cut -d' ' -f1)" = "$PREVIOUS_MANIFEST_SHA256" || { echo 'the manifest of the current Office pair does not match its selection' >&2; exit 1; }
+if sudo test -e /opt/axioma-office-pair/activation-journal.json; then
+  # While the journal of an activation remains, the live selection names its destination: step 8
+  # published it and only the rollback sets it back.  The digest of the pair that was active
+  # before is the one that journal kept.
+  PREVIOUS_MANIFEST_SHA256=$(sudo python3 -I -c 'import base64,json,sys; print(json.loads(base64.b64decode(json.load(open(sys.argv[1]))["previous_selection_b64"], validate=True))["manifest_sha256"])' /opt/axioma-office-pair/activation-journal.json) || { echo 'the activation journal cannot be read: /opt/axioma-office-pair/activation-journal.json' >&2; exit 1; }
+  [[ $PREVIOUS_MANIFEST_SHA256 =~ ^[0-9a-f]{64}$ ]] || { echo 'the activation journal does not keep the digest of the pair that was active before' >&2; exit 1; }
+  echo 'PREVIOUS_MANIFEST_SHA256 measured from the activation journal'
+else
+  PREVIOUS_MANIFEST_SHA256=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' /etc/axioma-office/platform-pair-selection.json)
+  test "$(sudo sha256sum /opt/axioma-office-pair/current/pair-manifest.json | cut -d' ' -f1)" = "$PREVIOUS_MANIFEST_SHA256" || { echo 'the manifest of the current Office pair does not match its selection' >&2; exit 1; }
+  echo 'PREVIOUS_MANIFEST_SHA256 measured from the live selection'
+fi
 ```
 
 **3 · Las herramientas del release nuevo.** Instalar desde el objeto `SHA`,
@@ -362,7 +377,10 @@ unidad. No toca la base de la Oficina. Su stdout es una línea JSON con
 `forward`, `rollback` y `steps`; la salida de cada migrador va a stderr con su
 paso. Sale 0 con `forward` en `ok`, 3 con `forward` en `failed` y 1, sin JSON,
 con una sola línea `drill refused: …`. `DUMP` es la ruta del volcado que fijó
-el bloque anterior (la de su recibo): en otra terminal, asignársela antes.
+el bloque anterior (la de su recibo). En otra terminal no se lee a mano: el
+directorio del respaldo es `root:root 0700`. Se vuelve a pegar ese bloque del
+respaldo, que es autónomo y la fija de nuevo (toma otro respaldo, y el ensayo
+corre con ese).
 
 ```bash
 set -euo pipefail
@@ -532,9 +550,9 @@ del release que estaba activo antes. La vuelta atrás, que ya es ese camino,
 imprime solo la causa.
 Un cerrojo que no se toma después de la parada (el de runtime, cuando un
 proceso que el lanzador arrancó sigue vivo y lo sujeta) o que no admite abrirse
-sale con la causa, la línea `RECOVERY_REQUIRED` y la de los servicios
-detenidos, como toda falla desde la parada; antes de la parada sale con
-`nothing was stopped by this run`.
+sale con la causa y la de los servicios detenidos, como toda falla desde la
+parada; la línea `RECOVERY_REQUIRED` solo la imprime con el diario en
+`DDL_STARTED`. Antes de la parada sale con `nothing was stopped by this run`.
 
 **El callejón sin diario** (`after_recover_fail`). Solo llega en una vuelta
 atrás de una activación interrumpida antes de que arrancara la migración nueva
@@ -652,7 +670,11 @@ hashes vivos en buen estado no hay nada que devolver. Si la consulta falla con
 anterior no llegó a terminar: seguir por «Repetir una restauración cortada».
 
 **Restaurar el volcado y devolver los hashes.** Vuelve a medir lo del primer
-bloque (solo lecturas), para que se pueda pegar solo en otra terminal.
+bloque (solo lecturas), para que se pueda pegar solo en otra terminal, y
+antes de su primera escritura cuenta los hashes guardados igual que **Contar**:
+pegado solo sin ellos —antes de Guardar y Contar, o repetido tras una
+restauración completa, que ya borró la base temporal—, se niega mandando a
+«Repetir una restauración cortada» y no toca `axioma_office`.
 
 ```bash
 set -euo pipefail
@@ -672,6 +694,14 @@ test "$(sudo sha256sum "$PRE_DUMP" | cut -d' ' -f1)" = "$(sudo python3 -I -c 'im
 SCHEMA=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<"SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'axioma_office';")
 CHARSET=${SCHEMA%%$'\t'*}
 COLLATION=${SCHEMA##*$'\t'}
+SAVED_COUNTS=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
+SELECT COUNT(*), COALESCE(SUM(password_hash NOT REGEXP '^\\$2[aby]\\$[0-9]{2}\\$[./A-Za-z0-9]{53}$'), 0) FROM axioma_restore_hashes.jax_users_password_hash;
+SQL
+) || { echo 'the kept hashes could not be counted: with ERROR 1146 or 1049 the scratch database or its table does not exist; go to "Repetir una restauración cortada"' >&2; exit 1; }
+printf 'hashes guardados, sin forma bcrypt: %s\n' "$(printf '%s' "$SAVED_COUNTS" | tr '\t' ' ')"
+read -r SAVED_ROWS SAVED_ODD <<<"$SAVED_COUNTS"
+test "$SAVED_ROWS" -gt 0 || { echo "no live password hash was kept ($SAVED_ROWS rows): go to \"Repetir una restauración cortada\"" >&2; exit 1; }
+test "$SAVED_ODD" = 0 || { echo "$SAVED_ODD kept hashes are not of the bcrypt shape: go to \"Repetir una restauración cortada\"" >&2; exit 1; }
 sudo /usr/local/libexec/axioma-office-mariadb-admin <<SQL
 DROP DATABASE axioma_office;
 CREATE DATABASE axioma_office CHARACTER SET $CHARSET COLLATE $COLLATION;
@@ -715,12 +745,15 @@ el bloque **Contar los hashes guardados**:
 - Si imprime los dos conteos, el intento anterior llegó a guardar los hashes;
   no se sabe si el `DROP` corrió y da igual: la base temporal **no se borra** y
   el bloque **Guardar los hashes vivos** no se repite. Seguir con **Restaurar
-  el volcado y devolver los hashes**. En otra terminal, antes de ese bloque
-  repetir **Medir**, que solo lee.
-- Si imprime los conteos pero no pasan (por ejemplo 0 cuentas: el corte cayó
-  dentro de la creación de la tabla), la base temporal no guardó nada y el
-  `DROP` tampoco corrió: usar el bloque de abajo, que en ese caso sí la borra,
-  y repetir desde **Guardar los hashes vivos**.
+  el volcado y devolver los hashes**, que re-mide todo lo suyo y vuelve a
+  contar antes de escribir.
+- Si imprime los conteos y no pasan, hay dos casos. Con 0 cuentas (el corte
+  cayó dentro de la creación de la tabla) la base temporal no guardó nada y
+  el `DROP` tampoco corrió: usar el bloque de abajo, que en ese caso sí la
+  borra, y repetir desde **Guardar los hashes vivos**. Con cuentas y algún
+  hash sin forma bcrypt (el segundo número mayor que 0) la base temporal sí
+  guardó filas y el bloque de abajo se niega a borrarla: parar, como manda
+  **Contar los hashes guardados**, y no borrarla a mano.
 - Si falla con `ERROR 1146` o `1049`, el intento se cortó antes de que los
   hashes se guardaran, y por tanto antes del `DROP`: la base de la Oficina
   está intacta. Quitar la base temporal con este bloque, que se niega si la

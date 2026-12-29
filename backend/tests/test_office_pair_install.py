@@ -217,12 +217,13 @@ def test_upgrade_runbook_restore_keeps_the_live_password_hashes_inside_the_serve
                  "DROP DATABASE axioma_restore_hashes;", "Repetir el mismo comando con `--rollback`"):
         order.append(section.index(step, order[-1] + 1))
     assert len(re.findall(r"DROP DATABASE axioma_restore_hashes;", section)) == 1
-    # Both counts demand the backup's own HASH shape.  The SQL literal is that regex with
-    # every backslash doubled: the server reads one of each pair.  A literal with single
+    # Every count demands the backup's own HASH shape: Contar, the gate of Restaurar before its
+    # DROP and the count of Restaurar after giving the hashes back.  The SQL literal is that regex
+    # with every backslash doubled: the server reads one of each pair.  A literal with single
     # backslashes matches nothing on a real server (measured), so the doubling is exact here.
     shapes = re.findall(r"NOT REGEXP '([^']+)'", section)
     doubled = hashed.replace("\\d", "[0-9]").replace("\\", "\\\\")
-    assert shapes == ["^" + doubled + "$"] * 2
+    assert shapes == ["^" + doubled + "$"] * 3
 
 
 def test_upgrade_runbook_restore_compares_only_the_digests_of_the_dump_and_its_receipt():
@@ -261,6 +262,62 @@ def test_upgrade_runbook_second_attempt_of_the_restore_keeps_the_scratch_copy_of
     dropping = [block for block in _blocks(retry) if "DROP DATABASE IF EXISTS axioma_restore_hashes;" in block]
     assert len(dropping) == 1
     assert dropping[0].index("it is not dropped") < dropping[0].index("DROP DATABASE IF EXISTS axioma_restore_hashes;")
+
+
+def test_upgrade_runbook_measures_the_previous_digest_from_the_journal_while_one_remains():
+    section = _upgrade_section()
+    # Step 8 of an activation publishes the destination in the live selection, and only the
+    # rollback sets it back.  With a journal of that activation remaining, the block of the digests
+    # of point 2 must not take the previous digest from the live selection: it names the
+    # destination, and the resume and the rollback are both refused for that digest.
+    measuring = [block for block in _blocks(section) if "ADOPTED=" in block]
+    assert len(measuring) == 1
+    lines = measuring[0].splitlines()
+    assignments = [n for n, line in enumerate(lines) if line.lstrip().startswith("PREVIOUS_MANIFEST_SHA256=$(")]
+    assert len(assignments) == 2
+    from_journal, from_selection = (lines[n] for n in assignments)
+    assert "previous_selection_b64" in from_journal and "/opt/axioma-office-pair/activation-journal.json" in from_journal
+    assert "/etc/axioma-office/platform-pair-selection.json" in from_selection and "previous_selection_b64" not in from_selection
+    gate = [n for n, line in enumerate(lines) if line.strip().startswith("if sudo test -e /opt/axioma-office-pair/activation-journal.json; then")]
+    otherwise = [n for n, line in enumerate(lines) if line.strip() == "else"]
+    end = [n for n, line in enumerate(lines) if line.strip() == "fi"]
+    assert len(gate) == 1 and len(otherwise) == 1 and len(end) == 1
+    assert gate[0] < assignments[0] < otherwise[0] < assignments[1] < end[0]
+    # The manifest of current is compared only in the branch without a journal: with one, current
+    # already points at the destination.
+    current = [n for n, line in enumerate(lines) if "/opt/axioma-office-pair/current/pair-manifest.json" in line]
+    assert len(current) == 1 and otherwise[0] < current[0] < end[0]
+    # Each way says on screen where the digest came from, inside its own branch.
+    for said, between in (("PREVIOUS_MANIFEST_SHA256 measured from the activation journal", (gate[0], otherwise[0])),
+                          ("PREVIOUS_MANIFEST_SHA256 measured from the live selection", (otherwise[0], end[0]))):
+        said_at = [n for n, line in enumerate(lines) if line.strip().startswith("echo ") and said in line]
+        assert len(said_at) == 1 and between[0] < said_at[0] < between[1], said
+    # In a new terminal the recipe pastes that block again, and it says where the digest comes
+    # from.  The prose wraps, so it is read with its line breaks folded.
+    recipe = " ".join(section[:section.index("```bash")].split())
+    assert "volver a pegar el bloque que mide los digests del punto 2" in recipe
+    assert "activation-journal.json" in recipe
+
+
+def test_upgrade_runbook_restore_counts_the_kept_hashes_before_its_first_write():
+    section = _restore_section()
+    restoring = [block for block in _blocks(section) if "DROP DATABASE axioma_office;" in block]
+    assert len(restoring) == 1
+    lines = _logical_lines(restoring[0])
+    drop = [n for n, line in enumerate(lines) if line.startswith("DROP DATABASE axioma_office;")]
+    assert len(drop) == 1
+    head = lines[:drop[0]]
+    # Pasted alone without kept hashes (before Guardar and Contar, or pasted again once a complete
+    # restoration dropped the scratch copy) the block used to DROP axioma_office first and die
+    # later in the UPDATE against a scratch copy that was not there.  The count of Contar comes
+    # first now, with the way back it names, and nothing before the DROP writes.
+    counting = [n for n, line in enumerate(head) if "SELECT COUNT(*), COALESCE(SUM(password_hash NOT REGEXP" in line]
+    assert len(counting) == 1
+    assert "axioma_restore_hashes.jax_users_password_hash" in head[counting[0]]
+    assert any("Repetir una restauración cortada" in line for line in head[counting[0]:])
+    assert not any(re.search(r"\b(INSERT|UPDATE|DELETE|ALTER|TRUNCATE|CREATE|DROP|REPLACE|GRANT)\b", line) for line in head), head
+    # The promise of the section, at its head, is true and complete.
+    assert "se niega antes de tocar nada" in _upgrade_section()
 
 
 
