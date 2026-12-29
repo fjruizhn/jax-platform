@@ -271,6 +271,8 @@ describe('Virtual Office', () => {
     show()
     fireEvent.click(await screen.findByRole('button', { name: 'Administrable' }))
     expect(await screen.findByRole('button', { name: 'Gestionar invitaciones' })).toBeInTheDocument()
-    expect(invitations.list).toHaveBeenCalledWith(24, { limit: 25, cursor: null })
+    // El botón ya está en el DOM antes de que corra el efecto que lista las
+    // invitaciones: en un corredor lento la llamada todavía no se hizo.
+    await waitFor(() => expect(invitations.list).toHaveBeenCalledWith(24, { limit: 25, cursor: null }))
   })
 })
