@@ -131,10 +131,12 @@ def test_upgrade_runbook_rolls_back_with_the_same_command_as_the_activation():
     runbook = (SCRIPT.parents[2] / "docs/runbooks/office-dedicated-stack.md").read_text(encoding="utf-8")
     section = runbook[runbook.index("## 5. Actualizar a otro release"):]
     joined = " ".join(line.rstrip("\\") for line in section.splitlines())
-    # The install line of point 3 ends in the name of the tool: it captures nothing.
-    commands = [command.split() for command in re.findall(r"axioma-office-pair-activate\s+([^`\n]*)", joined) if command.strip()]
-    rollbacks = [command for command in commands if "--rollback" in command]
-    forwards = [command for command in commands if "--rollback" not in command]
+    # An invocation of the tool always starts with --release: the install line of point 3
+    # ends in the tool's name and captures only what follows it up to the closing fence.
+    activations = [command.split() for command in re.findall(r"axioma-office-pair-activate\s+([^`\n]*)", joined)
+                   if command.strip().startswith("--release")]
+    rollbacks = [command for command in activations if "--rollback" in command]
+    forwards = [command for command in activations if "--rollback" not in command]
     assert len(rollbacks) == 1 and len(forwards) == 1
     wheelhouse = forwards[0].index("--worker-wheelhouse")
     assert forwards[0][wheelhouse + 1] == '"$WHEELHOUSE"'
@@ -147,8 +149,54 @@ def _restore_section() -> str:
     return runbook[runbook.index("**`RESTORE_REQUIRED`"):]
 
 
+def _upgrade_section() -> str:
+    runbook = (SCRIPT.parents[2] / "docs/runbooks/office-dedicated-stack.md").read_text(encoding="utf-8")
+    return runbook[runbook.index("## 5. Actualizar a otro release"):]
+
+
 def _blocks(section: str) -> list[str]:
     return re.findall(r"```bash\n(.*?)```", section, re.S)
+
+
+def _logical_lines(block: str) -> list[str]:
+    """The block without its line continuations: one entry per command line."""
+    lines = []
+    for line in block.splitlines():
+        if lines and lines[-1].endswith("\\"):
+            lines[-1] = lines[-1][:-1] + line
+        else:
+            lines.append(line)
+    return lines
+
+
+def test_every_bash_block_of_the_upgrade_runbook_starts_with_the_shell_options():
+    # Each block is pasted on its own, maybe in a new terminal hours later: the options of the
+    # first block reach no other, and without them a failing test or cmp was mute and a failed
+    # pipe installed what it had read, which was nothing.
+    blocks = _blocks(_upgrade_section())
+    assert len(blocks) >= 20
+    assert [block.splitlines()[0] for block in blocks] == ["set -euo pipefail"] * len(blocks)
+
+
+def test_upgrade_runbook_blocks_name_their_causes_and_remeasure_what_a_new_terminal_lacks():
+    section = _upgrade_section()
+    blocks = _blocks(section)
+    # Every test and every cmp says what failed before it cuts the block.
+    for number, block in enumerate(blocks, 1):
+        for line in _logical_lines(block):
+            if re.match(r"(sudo\s+)?test\s", line) or "sudo cmp -s" in line:
+                assert "echo " in line and line.endswith("exit 1; }"), (number, line)
+    # The digests of the adopted pair are measured on disk, never typed in again over the measured ones.
+    assert "JAX_SHA='" not in section and "PAIR_MANIFEST_SHA256='" not in section
+    assert "JAX_SHA=${BASH_REMATCH[1]}" in section
+    # The blocks that come after a stopped Office, maybe hours later, read the revision from the journal.
+    journal = '["target_release"].rsplit("/", 1)[-1][:40]'
+    measuring = [block for block in blocks if "PRE_RECEIPT=" in block]
+    assert len(measuring) == 2 and all("SHA=$(sudo python3 -I -c" in block and journal in block for block in measuring)
+    # The one read of a directory only root crosses is made as root.
+    assert [line for line in section.splitlines() if "compose.yml" in line and "grep" in line] == [
+        'sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/mariadb/docker-compose.yml" | grep -F \'image:\'',
+        "sudo grep -F 'image:' /etc/axioma-office/mariadb/compose.yml"]
 
 
 def test_upgrade_runbook_restore_keeps_the_live_password_hashes_inside_the_server():

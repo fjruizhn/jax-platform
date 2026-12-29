@@ -239,6 +239,18 @@ responde: va en una ventana de mantenimiento, con el respaldo vigente de
 `/var/lib/axioma-office-mariadb`. Cada valor se mide donde esta sección dice;
 nada se escribe de memoria.
 
+**Una sola terminal para toda la sección.** Cada bloque se pega entero y en
+orden, y los siguientes usan variables que fijan los anteriores: `SHA`,
+`SOURCE` y `MEASURED_HOST` (punto 1), `JAX_SHA`, `PAIR_MANIFEST_SHA256` y
+`PREVIOUS_MANIFEST_SHA256` (punto 2) y `WHEELHOUSE` (punto 5). En una terminal
+nueva, antes de seguir: repetir el punto 1 desde `SHA=` (crea otro `SOURCE`
+con el mismo árbol), volver a pegar el bloque que mide los digests del punto
+2 y el primero del punto 5, y después el bloque que toque. Los bloques de la restauración
+re-miden solos lo que necesitan; el callejón sin diario dice qué fijar. Cada
+bloque empieza por `set -euo pipefail`: el primer paso que falla imprime su
+causa y corta el bloque (en una terminal interactiva la cierra), así que cada
+bloque se puede volver a pegar solo.
+
 **1 · Requisitos.** `SHA` es el commit nuevo con CI verde y veredicto Sol sobre
 ese mismo SHA. `SOURCE` se prepara como en la §1 y además se extrae su árbol:
 el activador ejecuta desde ahí los instaladores de los trabajadores y el guion
@@ -252,13 +264,13 @@ SOURCE=$(sudo mktemp -d /var/tmp/office-reviewed.XXXXXXXX)
 sudo git -C "$SOURCE" init -q
 sudo git -C "$SOURCE" remote add origin https://github.com/fjruizhn/jax-platform.git
 sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" fetch --no-tags origin "$SHA"
-test "$(sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" rev-parse FETCH_HEAD^{commit})" = "$SHA"
+test "$(sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" rev-parse FETCH_HEAD^{commit})" = "$SHA" || { echo "origin did not serve $SHA: FETCH_HEAD names another commit" >&2; exit 1; }
 sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" fsck --strict --no-dangling
 sudo sh -c 'umask 022; GIT_NO_REPLACE_OBJECTS=1 git -C "$1" checkout --detach --force "$2"' sh "$SOURCE" "$SHA"
-test "$(sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" rev-parse HEAD)" = "$SHA"
+test "$(sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" rev-parse HEAD)" = "$SHA" || { echo "the checked-out tree is not $SHA" >&2; exit 1; }
 MEASURED_HOST=$(sudo docker inspect --format '{{range .NetworkSettings.Networks}}{{.Gateway}}{{end}}' axioma-office-mariadb)
-test -n "$MEASURED_HOST"
-test "$(sudo awk -F= '$1=="JAX_DB_GRANTEE_HOST" {print $2}' /etc/axioma-office/deployment.env)" = "$MEASURED_HOST"
+test -n "$MEASURED_HOST" || { echo 'the gateway of the Office database container could not be measured' >&2; exit 1; }
+test "$(sudo awk -F= '$1=="JAX_DB_GRANTEE_HOST" {print $2}' /etc/axioma-office/deployment.env)" = "$MEASURED_HOST" || { echo "JAX_DB_GRANTEE_HOST of deployment.env is not the measured gateway $MEASURED_HOST" >&2; exit 1; }
 ```
 
 **2 · El par nuevo desciende del instalado.** Medir el par instalado; esos dos
@@ -267,19 +279,25 @@ al construir el par de `SHA` según [despliegue.md](despliegue.md) §1. El
 activador rechaza un release cuyo linaje no desciende del par instalado.
 
 ```bash
+set -euo pipefail
 sudo python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); print("platform_predecessor", x["jax_platform_revision"]); print("jax_predecessor", x["jax_revision"]); print("previous_manifest_sha256", x["manifest_sha256"])' /etc/axioma-office/platform-pair-selection.json
 sudo readlink /opt/axioma-office-pair/current
 ```
 
-Adoptarlo como en la §3, con sus dos comprobaciones de que JAX no cambió, y
-medir los dos digests que la activación exige:
+Adoptarlo como en la §3, con sus dos comprobaciones de que JAX no cambió. Los
+dos digests que la activación exige se miden en disco sobre el par adoptado,
+no se escriben de memoria: su directorio nombra las dos revisiones y el
+resumen de su manifiesto es el digest:
 
 ```bash
-JAX_SHA='SHA_JAX_EMPAREJADO'
-PAIR_MANIFEST_SHA256='SHA256_DEL_MANIFIESTO_VERIFICADO'
-test "$(sudo sha256sum "/opt/jax-platform-pair/releases/$SHA-$JAX_SHA/pair-manifest.json" | cut -d' ' -f1)" = "$PAIR_MANIFEST_SHA256"
+set -euo pipefail
+ADOPTED=$(sudo find /opt/jax-platform-pair/releases -mindepth 1 -maxdepth 1 -type d -name "$SHA-*" -printf '%f\n')
+[[ $ADOPTED =~ ^$SHA-([0-9a-f]{40})$ ]] || { echo "expected exactly one adopted pair of $SHA under /opt/jax-platform-pair/releases; found: ${ADOPTED//$'\n'/ }" >&2; exit 1; }
+JAX_SHA=${BASH_REMATCH[1]}
+PAIR_MANIFEST_SHA256=$(sudo sha256sum "/opt/jax-platform-pair/releases/$ADOPTED/pair-manifest.json" | cut -d' ' -f1)
+test "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["jax_revision"])' "/opt/jax-platform-pair/releases/$ADOPTED/pair-manifest.json")" = "$JAX_SHA" || { echo "the manifest of the adopted pair names another JAX revision than its directory: $ADOPTED" >&2; exit 1; }
 PREVIOUS_MANIFEST_SHA256=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["manifest_sha256"])' /etc/axioma-office/platform-pair-selection.json)
-test "$(sudo sha256sum /opt/axioma-office-pair/current/pair-manifest.json | cut -d' ' -f1)" = "$PREVIOUS_MANIFEST_SHA256"
+test "$(sudo sha256sum /opt/axioma-office-pair/current/pair-manifest.json | cut -d' ' -f1)" = "$PREVIOUS_MANIFEST_SHA256" || { echo 'the manifest of the current Office pair does not match its selection' >&2; exit 1; }
 ```
 
 **3 · Las herramientas del release nuevo.** Instalar desde el objeto `SHA`,
@@ -289,6 +307,7 @@ con `--stage-only`, que solo trae este release), el activador y el respaldo de
 la base. Ninguno lo usa la API en marcha.
 
 ```bash
+set -euo pipefail
 STAGE=$(sudo mktemp /var/tmp/office-upgrade-tools.XXXXXXXX)
 for tool in install-office-base-runtime.sh:axioma-office-base-install install-office-pair-release.py:axioma-office-pair-install office-db-backup.py:axioma-office-db-backup; do
   sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/${tool%%:*}" | sudo tee "$STAGE" >/dev/null
@@ -296,6 +315,7 @@ for tool in install-office-base-runtime.sh:axioma-office-base-install install-of
 done
 sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/activate-office-pair-release.sh" | sudo tee "$STAGE" >/dev/null
 sudo install -o root -g root -m 0750 "$STAGE" /usr/local/libexec/axioma-office-pair-activate
+sudo unlink "$STAGE"
 ```
 
 Con el instalador del par ya nuevo, dejar el release destino copiado bajo
@@ -303,7 +323,7 @@ Con el instalador del par ya nuevo, dejar el release destino copiado bajo
 lee ni mueve selección ni selector; repetido, responde `already staged`.
 
 ```bash
-sudo unlink "$STAGE"
+set -euo pipefail
 sudo /usr/local/libexec/axioma-office-pair-install --stage-only \
   --source-release "/opt/jax-platform-pair/releases/$SHA-$JAX_SHA" \
   --expected-platform-sha "$SHA" --expected-jax-sha "$JAX_SHA" \
@@ -314,8 +334,11 @@ sudo /usr/local/libexec/axioma-office-pair-install --stage-only \
 tienen que ser ya los del release nuevo: si alguno difiere, ir al punto 10.
 
 ```bash
-sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/mariadb/docker-compose.yml" | sudo cmp -s - /etc/axioma-office/mariadb/compose.yml
-sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/systemd/axioma-office-database.service" | sudo cmp -s - /etc/systemd/system/axioma-office-database.service
+set -euo pipefail
+sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/mariadb/docker-compose.yml" | sudo cmp -s - /etc/axioma-office/mariadb/compose.yml \
+  || { echo 'installed compose.yml differs from the target release or cannot be read: go to point 10 before going on' >&2; exit 1; }
+sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/systemd/axioma-office-database.service" | sudo cmp -s - /etc/systemd/system/axioma-office-database.service \
+  || { echo 'installed axioma-office-database.service differs from the target release or cannot be read: go to point 10 before going on' >&2; exit 1; }
 ```
 
 El respaldo lo toma `axioma-office-db-backup --output-dir DIR`: exige el
@@ -323,6 +346,7 @@ directorio ya creado, `root:root 0700` y vacío, prueba la restauración en un
 contenedor desechable y devuelve el recibo en su última línea de stdout.
 
 ```bash
+set -euo pipefail
 MANUAL=/srv/jax-data/respaldo-oficina/manual-$(date -u +%Y%m%dT%H%M%SZ)
 sudo install -d -o root -g root -m 0700 "$MANUAL"
 RECEIPT=$(sudo /usr/local/libexec/axioma-office-db-backup --output-dir "$MANUAL")
@@ -337,9 +361,11 @@ anterior, el del nuevo y otra vez el del anterior, cada uno como lo lanza su
 unidad. No toca la base de la Oficina. Su stdout es una línea JSON con
 `forward`, `rollback` y `steps`; la salida de cada migrador va a stderr con su
 paso. Sale 0 con `forward` en `ok`, 3 con `forward` en `failed` y 1, sin JSON,
-con una sola línea `drill refused: …`.
+con una sola línea `drill refused: …`. `DUMP` es la ruta del volcado que fijó
+el bloque anterior (la de su recibo): en otra terminal, asignársela antes.
 
 ```bash
+set -euo pipefail
 sudo "$SOURCE/ops/virtualoffice/tests/office-upgrade-drill.sh" --previous-release /opt/axioma-office-pair/current \
   --target-release "/opt/axioma-office-pair/releases/$SHA-$JAX_SHA" --dump "$DUMP"
 ```
@@ -367,9 +393,10 @@ instalación histórica de JAX, que apunta a otro directorio y a otro
 temporizador. En ese caso, parar y decidir con Fernando cómo se construye.
 
 ```bash
+set -euo pipefail
 WHEELHOUSE=/opt/axioma-office-dedicated-wheelhouse
-sudo test -d "$WHEELHOUSE"
-sudo test ! -L "$WHEELHOUSE"
+sudo test -d "$WHEELHOUSE" || { echo "the wheelhouse is absent: $WHEELHOUSE" >&2; exit 1; }
+sudo test ! -L "$WHEELHOUSE" || { echo "the wheelhouse is a symlink: $WHEELHOUSE" >&2; exit 1; }
 sudo python3 -I - "$SOURCE/ops/virtualoffice/worker-requirements.lock" "$WHEELHOUSE" <<'PY'
 import hashlib, re, sys
 from pathlib import Path
@@ -416,6 +443,7 @@ Todo lo demás va a stderr. Antes de detener nada, la activación toma su propio
 respaldo bajo `pre-upgrade/`: es el que usa la restauración del punto 7.
 
 ```bash
+set -euo pipefail
 sudo /usr/local/libexec/axioma-office-pair-activate --release "/opt/jax-platform-pair/releases/$SHA-$JAX_SHA" \
   --source "$SOURCE" --revision "$SHA" --expected-jax-sha "$JAX_SHA" \
   --expected-manifest-sha256 "$PAIR_MANIFEST_SHA256" --previous-manifest-sha256 "$PREVIOUS_MANIFEST_SHA256" \
@@ -426,14 +454,15 @@ sudo /usr/local/libexec/axioma-office-pair-activate --release "/opt/jax-platform
 las dos rutas que el activador exige.
 
 ```bash
+set -euo pipefail
 BIND=$(sudo awk -F= '$1=="OFFICE_BACKEND_BIND" {print $2}' /etc/axioma-office/runtime.env)
 PORT=$(sudo awk -F= '$1=="OFFICE_BACKEND_PORT" {print $2}' /etc/axioma-office/runtime.env)
-test "$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 "http://$BIND:$PORT/api/apariencia")" = 200
-test "$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 "http://$BIND:$PORT/api/virtual-office/session")" = 401
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 "http://$BIND:$PORT/api/apariencia")" = 200 || { echo "GET /api/apariencia on $BIND:$PORT did not answer 200" >&2; exit 1; }
+test "$(curl --silent --output /dev/null --write-out '%{http_code}' --max-time 5 "http://$BIND:$PORT/api/virtual-office/session")" = 401 || { echo "GET /api/virtual-office/session on $BIND:$PORT did not answer 401" >&2; exit 1; }
 sudo systemctl is-active axioma-office-database.service axioma-office-migrate.service axioma-office-backend.service
 sudo systemctl is-active axioma-office-delivery.timer
-test "$(sudo readlink /opt/axioma-office-pair/current)" = "releases/$SHA-$JAX_SHA"
-test "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["jax_platform_revision"])' /etc/axioma-office/platform-pair-selection.json)" = "$SHA"
+test "$(sudo readlink /opt/axioma-office-pair/current)" = "releases/$SHA-$JAX_SHA" || { echo 'current does not point at the new pair' >&2; exit 1; }
+test "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["jax_platform_revision"])' /etc/axioma-office/platform-pair-selection.json)" = "$SHA" || { echo 'the selection does not name the new revision' >&2; exit 1; }
 sudo /usr/local/libexec/axioma-office-base-artifact-readiness "$SOURCE" "$SHA" --phase upgrade
 ```
 
@@ -454,6 +483,7 @@ repone el temporizador; y aparta el diario como
 activación ya terminó, no hay diario y responde `nothing to roll back`.
 
 ```bash
+set -euo pipefail
 sudo /usr/local/libexec/axioma-office-pair-activate --release "/opt/jax-platform-pair/releases/$SHA-$JAX_SHA" \
   --source "$SOURCE" --revision "$SHA" --expected-jax-sha "$JAX_SHA" \
   --expected-manifest-sha256 "$PAIR_MANIFEST_SHA256" --previous-manifest-sha256 "$PREVIOUS_MANIFEST_SHA256" \
@@ -499,9 +529,10 @@ causa y
 Repetir el comando ya no sirve (`nothing to roll back`). Salir a mano:
 
 ```bash
+set -euo pipefail
 sudo python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["release"], x["jax_platform_revision"])' /etc/axioma-office/platform-pair-selection.json
 sudo readlink /opt/axioma-office-pair/current
-test ! -e /opt/axioma-office-pair/activation-journal.json
+test ! -e /opt/axioma-office-pair/activation-journal.json || { echo 'an activation journal exists: this is not the dead end without a journal, and the API must not be started by hand' >&2; exit 1; }
 sudo systemctl start axioma-office-backend.service
 ```
 
@@ -510,9 +541,13 @@ corre antes su migrador. Después, como en el punto 6, las dos rutas y el
 `is-active` de las tres unidades (`axioma-office-database`, `axioma-office-migrate`
 y `axioma-office-backend`); el temporizador va al final, porque ahora mismo está
 detenido: si `activation-timer.was-active` existe, se repone con el guion y la
-revisión que usa el activador para eso, y esa marca se deja como está (punto 13):
+revisión que usa el activador para eso, y esa marca se deja como está (punto
+13). Ese guion sale de `SOURCE`, que aquí no se puede medir (ya no hay
+diario): en otra terminal, antes repetir el punto 1 desde `SHA=`, que lo fija.
 
 ```bash
+set -euo pipefail
+# En otra terminal: antes, el punto 1 desde SHA=, que fija SOURCE.
 PREVIOUS_REVISION=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["jax_platform_revision"])' /etc/axioma-office/platform-pair-selection.json)
 sudo "$SOURCE/ops/virtualoffice/enable-office-delivery-timer.sh" --source "$SOURCE" --revision "$PREVIOUS_REVISION"
 sudo systemctl is-active axioma-office-delivery.timer
@@ -541,12 +576,18 @@ cuentas. Nunca salen al terminal: solo dos conteos. La base se recrea con el
 juego de caracteres y el cotejamiento medidos en ese momento; Compose declara
 `utf8mb4` y `utf8mb4_uca1400_ai_ci`. El volcado de una sola base no trae
 `CREATE DATABASE` ni `USE`: por eso van delante. Son cuatro bloques y van en
-este orden: medir, guardar los hashes, contarlos, restaurar.
+este orden: medir, guardar los hashes, contarlos, restaurar. **Medir** y
+**Restaurar** re-miden `SHA` desde el diario de la activación que se deshace:
+la restauración puede llegar horas después y en otra terminal. Todo lo que
+precede a sus escrituras son lecturas.
 
 **Medir.**
 
 ```bash
-test "$(sudo systemctl show axioma-office-backend.service -p ActiveState --value)" = inactive
+set -euo pipefail
+SHA=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_release"].rsplit("/", 1)[-1][:40])' /opt/axioma-office-pair/activation-journal.json) || { echo 'there is no activation journal to read the revision from: /opt/axioma-office-pair/activation-journal.json' >&2; exit 1; }
+[[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo 'the activation journal does not name an installed release under releases/' >&2; exit 1; }
+test "$(sudo systemctl show axioma-office-backend.service -p ActiveState --value)" = inactive || { echo 'the Office API is not stopped: the restoration runs only with the units stopped' >&2; exit 1; }
 PRE_RECEIPT=$(sudo python3 -I - "${SHA:0:8}" <<'PY'
 import glob, sys
 found = sorted(glob.glob(f'/srv/jax-data/respaldo-oficina/pre-upgrade/*-{sys.argv[1]}/receipt.json'))
@@ -556,7 +597,7 @@ print(found[0])
 PY
 )
 PRE_DUMP=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["dump"])' "$PRE_RECEIPT")
-test "$(sudo sha256sum "$PRE_DUMP" | cut -d' ' -f1)" = "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$PRE_RECEIPT")"
+test "$(sudo sha256sum "$PRE_DUMP" | cut -d' ' -f1)" = "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$PRE_RECEIPT")" || { echo 'the pre-upgrade dump does not match the digest of its receipt: do not go on' >&2; exit 1; }
 SCHEMA=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<"SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'axioma_office';")
 CHARSET=${SCHEMA%%$'\t'*}
 COLLATION=${SCHEMA##*$'\t'}
@@ -566,6 +607,7 @@ COLLATION=${SCHEMA##*$'\t'}
 temporal ya creada, su `CREATE DATABASE` falla con `ERROR 1007`.
 
 ```bash
+set -euo pipefail
 sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
 CREATE DATABASE axioma_restore_hashes;
 CREATE TABLE axioma_restore_hashes.jax_users_password_hash AS SELECT user_id, password_hash FROM axioma_office.jax_users;
@@ -575,14 +617,15 @@ SQL
 **Contar los hashes guardados.**
 
 ```bash
+set -euo pipefail
 HASH_COUNTS=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
 SELECT COUNT(*), COALESCE(SUM(password_hash NOT REGEXP '^\\$2[aby]\\$[0-9]{2}\\$[./A-Za-z0-9]{53}$'), 0) FROM axioma_restore_hashes.jax_users_password_hash;
 SQL
-)
+) || { echo 'the kept hashes could not be counted: with ERROR 1146 or 1049 the scratch database or its table does not exist; go to "Repetir una restauración cortada"' >&2; exit 1; }
 printf 'cuentas, hashes sin forma bcrypt: %s\n' "$(printf '%s' "$HASH_COUNTS" | tr '\t' ' ')"
 read -r HASH_ROWS HASH_ODD <<<"$HASH_COUNTS"
-test "$HASH_ROWS" -gt 0
-test "$HASH_ODD" = 0
+test "$HASH_ROWS" -gt 0 || { echo "no live password hash was kept ($HASH_ROWS rows): do not go on" >&2; exit 1; }
+test "$HASH_ODD" = 0 || { echo "$HASH_ODD kept hashes are not of the bcrypt shape: do not go on" >&2; exit 1; }
 ```
 
 El primer número tiene que ser mayor que 0 y el segundo 0; si no, parar: sin
@@ -590,9 +633,27 @@ hashes vivos en buen estado no hay nada que devolver. Si la consulta falla con
 `ERROR 1146` o `1049` (la tabla o la base temporal no existen), el bloque
 anterior no llegó a terminar: seguir por «Repetir una restauración cortada».
 
-**Restaurar el volcado y devolver los hashes.**
+**Restaurar el volcado y devolver los hashes.** Vuelve a medir lo del primer
+bloque (solo lecturas), para que se pueda pegar solo en otra terminal.
 
 ```bash
+set -euo pipefail
+SHA=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["target_release"].rsplit("/", 1)[-1][:40])' /opt/axioma-office-pair/activation-journal.json) || { echo 'there is no activation journal to read the revision from: /opt/axioma-office-pair/activation-journal.json' >&2; exit 1; }
+[[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo 'the activation journal does not name an installed release under releases/' >&2; exit 1; }
+test "$(sudo systemctl show axioma-office-backend.service -p ActiveState --value)" = inactive || { echo 'the Office API is not stopped: the restoration runs only with the units stopped' >&2; exit 1; }
+PRE_RECEIPT=$(sudo python3 -I - "${SHA:0:8}" <<'PY'
+import glob, sys
+found = sorted(glob.glob(f'/srv/jax-data/respaldo-oficina/pre-upgrade/*-{sys.argv[1]}/receipt.json'))
+if not found:
+    raise SystemExit('no pre-upgrade receipt of this revision')
+print(found[0])
+PY
+)
+PRE_DUMP=$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["dump"])' "$PRE_RECEIPT")
+test "$(sudo sha256sum "$PRE_DUMP" | cut -d' ' -f1)" = "$(sudo python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["sha256"])' "$PRE_RECEIPT")" || { echo 'the pre-upgrade dump does not match the digest of its receipt: do not go on' >&2; exit 1; }
+SCHEMA=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<"SELECT DEFAULT_CHARACTER_SET_NAME, DEFAULT_COLLATION_NAME FROM information_schema.SCHEMATA WHERE SCHEMA_NAME = 'axioma_office';")
+CHARSET=${SCHEMA%%$'\t'*}
+COLLATION=${SCHEMA##*$'\t'}
 sudo /usr/local/libexec/axioma-office-mariadb-admin <<SQL
 DROP DATABASE axioma_office;
 CREATE DATABASE axioma_office CHARACTER SET $CHARSET COLLATE $COLLATION;
@@ -601,7 +662,7 @@ SQL
 OBJECT_COUNTS=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = "axioma_office" AND table_type = "BASE TABLE"; SELECT COUNT(*) FROM information_schema.routines WHERE routine_schema = "axioma_office"; SELECT COUNT(*) FROM information_schema.triggers WHERE trigger_schema = "axioma_office";'
 )
 printf 'tablas, rutinas, disparadores: %s\n' "$(printf '%s\n' "$OBJECT_COUNTS" | paste -sd' ')"
-test "$(printf '%s\n' "$OBJECT_COUNTS" | paste -sd' ')" = "$(sudo python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["tables"], x["routines"], x["triggers"])' "$PRE_RECEIPT")"
+test "$(printf '%s\n' "$OBJECT_COUNTS" | paste -sd' ')" = "$(sudo python3 -I -c 'import json,sys; x=json.load(open(sys.argv[1])); print(x["tables"], x["routines"], x["triggers"])' "$PRE_RECEIPT")" || { echo 'the imported base does not have the tables, routines and triggers of the receipt: do not go on' >&2; exit 1; }
 sudo /usr/local/libexec/axioma-office-mariadb-admin <<'SQL'
 UPDATE axioma_office.jax_users u JOIN axioma_restore_hashes.jax_users_password_hash h ON h.user_id=u.user_id SET u.password_hash=h.password_hash WHERE u.password_hash='<HASH-REDACTADO-EN-EL-BACKUP>';
 SQL
@@ -610,7 +671,7 @@ SELECT COUNT(*) FROM axioma_office.jax_users WHERE password_hash NOT REGEXP '^\\
 SQL
 )
 printf 'cuentas sin hash bcrypt: %s\n' "$ODD"
-test "$ODD" = 0
+test "$ODD" = 0 || { echo "$ODD accounts have no bcrypt hash after giving the kept ones back: stop and decide with Fernando; the scratch database stays" >&2; exit 1; }
 sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'DROP DATABASE axioma_restore_hashes;'
 ```
 
@@ -648,6 +709,7 @@ el bloque **Contar los hashes guardados**:
   tabla guardó alguna fila, y repetir desde **Guardar los hashes vivos**.
 
 ```bash
+set -euo pipefail
 KEPT=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT COUNT(*) FROM information_schema.tables WHERE table_schema = "axioma_restore_hashes" AND table_name = "jax_users_password_hash";')
 if [[ $KEPT == 1 ]]; then
   KEPT=$(sudo /usr/local/libexec/axioma-office-mariadb-admin <<<'SELECT COUNT(*) FROM axioma_restore_hashes.jax_users_password_hash;')
@@ -695,10 +757,11 @@ directorio; y guarda el directorio tal cual, hashes de contraseña incluidos,
 bajo `root:root 0700`.
 
 ```bash
+set -euo pipefail
 SERVER_ID=$(sudo awk -F= '$1=="OFFICE_DB_SERVER_ID" {print $2}' /etc/axioma-office/mariadb/compose.env)
-test -n "$SERVER_ID"
+test -n "$SERVER_ID" || { echo 'OFFICE_DB_SERVER_ID is not declared in /etc/axioma-office/mariadb/compose.env' >&2; exit 1; }
 sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" show "$SHA:ops/virtualoffice/mariadb/docker-compose.yml" | grep -F 'image:'
-grep -F 'image:' /etc/axioma-office/mariadb/compose.yml
+sudo grep -F 'image:' /etc/axioma-office/mariadb/compose.yml
 sudo systemctl stop axioma-office-delivery.timer axioma-office-delivery.service axioma-office-backend.service axioma-office-migrate.service
 sudo systemctl stop axioma-office-database.service
 sudo install -d -o root -g root -m 0700 /srv/jax-data/respaldo-oficina
@@ -739,6 +802,7 @@ después el runtime de entrega y al final el temporizador. `WHEELHOUSE` es el de
 punto 5:
 
 ```bash
+set -euo pipefail
 sudo "$SOURCE/ops/virtualoffice/install-invitation-worker-release.sh" --release /opt/axioma-office-dedicated-delivery --revision "$SHA" --wheelhouse "$WHEELHOUSE" --lock "$SOURCE/ops/virtualoffice/worker-requirements.lock"
 sudo "$SOURCE/ops/virtualoffice/install-office-delivery-runtime.sh" --source "$SOURCE" --revision "$SHA"
 sudo "$SOURCE/ops/virtualoffice/enable-office-delivery-timer.sh" --source "$SOURCE" --revision "$SHA"
