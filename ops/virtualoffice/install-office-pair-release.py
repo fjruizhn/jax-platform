@@ -3,6 +3,8 @@
 
 Upgrades are deliberately a separate migration operation.  This installer is
 idempotent only for the same pair, so a JAX deployment cannot move Office.
+``--stage-only`` just puts a reviewed release under ``releases`` for that
+operation to switch to later: it reads and moves no selector.  OP 531.
 """
 from __future__ import annotations
 
@@ -78,12 +80,49 @@ def inactive(unit: str) -> None:
         raise RuntimeError(f'Office unit must be inactive: {unit}')
 
 
+def stage_release(source: Path, target: Path, attestor, expected_platform_sha: str, expected_jax_sha: str,
+                  expected_manifest_sha256: str) -> str:
+    """Put the reviewed release at ``target``; return ``'staged'`` or ``'already staged'``.
+
+    An existing ``target`` is never overwritten nor removed: it is accepted only
+    when it passes the same two checks as a fresh copy, and anything else found
+    there is reported as a different pair.
+    """
+    if target.exists():
+        try:
+            attestor.verify(target, expected_jxp=expected_platform_sha, expected_jax=expected_jax_sha)
+            if digest(target / 'pair-manifest.json') != expected_manifest_sha256:
+                raise RuntimeError('installed pair manifest differs')
+        except Exception as error:  # the attestor's refusal type is its own; any refusal means "not this pair"
+            raise RuntimeError('staged pair differs from reviewed release') from error
+        return 'already staged'
+    stage = Path(tempfile.mkdtemp(prefix='.office-pair.', dir=target.parent))
+    try:
+        shutil.rmtree(stage)
+        shutil.copytree(source, stage, symlinks=True)
+        attestor.verify(stage, expected_jxp=expected_platform_sha, expected_jax=expected_jax_sha)
+        if digest(stage / 'pair-manifest.json') != expected_manifest_sha256:
+            raise RuntimeError('copied pair manifest differs')
+        sync_tree(stage)
+        os.replace(stage, target)
+        sync_dir(target.parent)
+    finally:
+        if stage.exists():
+            shutil.rmtree(stage)
+    attestor.verify(target, expected_jxp=expected_platform_sha, expected_jax=expected_jax_sha)
+    if digest(target / 'pair-manifest.json') != expected_manifest_sha256:
+        raise RuntimeError('installed pair manifest differs')
+    return 'staged'
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument('--source-release', required=True, type=Path)
     parser.add_argument('--expected-platform-sha', required=True)
     parser.add_argument('--expected-jax-sha', required=True)
     parser.add_argument('--expected-manifest-sha256', required=True)
+    parser.add_argument('--stage-only', action='store_true',
+                        help='only copy the reviewed release under releases; no selector is read or moved')
     args = parser.parse_args()
     if os.geteuid() != 0:
         raise SystemExit('root required')
@@ -101,6 +140,10 @@ def main() -> None:
     if digest(source / 'pair-manifest.json') != args.expected_manifest_sha256:
         raise RuntimeError('source pair manifest digest differs')
     target = ROOT / 'releases' / f'{args.expected_platform_sha}-{args.expected_jax_sha}'
+    if args.stage_only:
+        state = stage_release(source, target, module, args.expected_platform_sha, args.expected_jax_sha, args.expected_manifest_sha256)
+        print(f'Office pair {state} {target}')
+        return
     expected = {
         'release': str(target), 'jax_platform_revision': args.expected_platform_sha,
         'jax_revision': args.expected_jax_sha, 'manifest_sha256': args.expected_manifest_sha256,
@@ -131,23 +174,7 @@ def main() -> None:
             return
         for unit in ('axioma-office-backend.service', 'axioma-office-migrate.service'):
             inactive(unit)
-        if not target.exists():
-            stage = Path(tempfile.mkdtemp(prefix='.office-pair.', dir=ROOT / 'releases'))
-            try:
-                shutil.rmtree(stage)
-                shutil.copytree(source, stage, symlinks=True)
-                module.verify(stage, expected_jxp=args.expected_platform_sha, expected_jax=args.expected_jax_sha)
-                if digest(stage / 'pair-manifest.json') != args.expected_manifest_sha256:
-                    raise RuntimeError('copied pair manifest differs')
-                sync_tree(stage)
-                os.replace(stage, target)
-                sync_dir(target.parent)
-            finally:
-                if stage.exists():
-                    shutil.rmtree(stage)
-        module.verify(target, expected_jxp=args.expected_platform_sha, expected_jax=args.expected_jax_sha)
-        if digest(target / 'pair-manifest.json') != args.expected_manifest_sha256:
-            raise RuntimeError('installed pair manifest differs')
+        stage_release(source, target, module, args.expected_platform_sha, args.expected_jax_sha, args.expected_manifest_sha256)
         current_link = ROOT / 'current'
         if current_link.exists() or current_link.is_symlink():
             if not current_link.is_symlink() or current_link.resolve(strict=True) != target:

@@ -86,63 +86,135 @@ def test_first_install_runbook_supplies_invitation_configuration_before_runtime_
     assert "FRONTEND_ORIGIN=https://virtualoffice.axioma-ia.io" in runbook[:first_runtime_plan]
 
 
-def test_office_pair_initial_install_is_idempotent_and_rejects_silent_upgrade(tmp_path, monkeypatch):
+def install(tmp_path, monkeypatch, platform_sha, *extra) -> dict:
+    """Run the installer once against the disposable tree that the calls of a test share.
+
+    The tree is built on the first call only, so every later call finds exactly
+    what the previous ones left, a removed runtime lock included.  The stand-in
+    attestor accepts any payload: to make a release look bad, a test tampers
+    with ``pair-manifest.json`` (which the installer re-checks) or replaces the
+    attestor.
+    """
     source_root = tmp_path / "jax-pairs"
     source = source_root / "first"
-    source.mkdir(parents=True)
-    (source / "pair-manifest.json").write_text('{"fixture":true}\n', encoding="utf-8")
-    (source / "payload").write_text("first release", encoding="utf-8")
-    (source / "payload-link").symlink_to("payload")
-    manifest_digest = hashlib.sha256((source / "pair-manifest.json").read_bytes()).hexdigest()
-    office_root = tmp_path / "office-pairs"
-    (office_root / "releases").mkdir(parents=True)
-    helper = office_root / "libexec/pair_artifact_readiness.py"
-    helper.parent.mkdir()
-    helper.write_text("def verify(*args, **kwargs): pass\n", encoding="utf-8")
-    (office_root / ".runtime.lock").touch()
-    selection = tmp_path / "platform-pair-selection.json"
+    root = tmp_path / "office-pairs"
+    selection = root / "platform-pair-selection.json"
+    helper = root / "libexec/pair_artifact_readiness.py"
+    if not source_root.exists():
+        source.mkdir(parents=True)
+        (source / "pair-manifest.json").write_text('{"fixture":true}\n', encoding="utf-8")
+        (source / "payload").write_text("first release", encoding="utf-8")
+        (source / "payload-link").symlink_to("payload")
+        (root / "releases").mkdir(parents=True)
+        helper.parent.mkdir()
+        helper.write_text("def verify(*args, **kwargs): pass\n", encoding="utf-8")
+        (root / ".runtime.lock").touch()
     spec = importlib.util.spec_from_file_location("office_pair_install_test", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    monkeypatch.setattr(module, "ROOT", office_root)
+    monkeypatch.setattr(module, "ROOT", root)
     monkeypatch.setattr(module, "SOURCE_ROOT", source_root)
     monkeypatch.setattr(module, "SELECTION", selection)
     monkeypatch.setattr(module, "HELPER", helper)
-    monkeypatch.setattr(module, "inactive", lambda _unit: None)
+    if "--stage-only" in extra:
+
+        def refuse(_unit):
+            raise AssertionError("stage-only must not require inactive units")
+        monkeypatch.setattr(module, "inactive", refuse)
+    else:
+        monkeypatch.setattr(module, "inactive", lambda _unit: None)
     monkeypatch.setattr(module.os, "geteuid", lambda: 0)
     monkeypatch.setattr(module, "read_selection", lambda path=None: json.loads((path or selection).read_text()))
-
-    def run(platform_sha):
-        monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--source-release", str(source),
+    manifest_digest = hashlib.sha256((source / "pair-manifest.json").read_bytes()).hexdigest()
+    monkeypatch.setattr(sys, "argv", [str(SCRIPT), "--source-release", str(source),
                                       "--expected-platform-sha", platform_sha,
                                       "--expected-jax-sha", "b" * 40,
-                                      "--expected-manifest-sha256", manifest_digest])
-        module.main()
+                                      "--expected-manifest-sha256", manifest_digest, *extra])
+    module.main()
+    return {"root": root}
 
-    run("a" * 40)
+
+def test_office_pair_initial_install_is_idempotent_and_rejects_silent_upgrade(tmp_path, monkeypatch):
+    root = install(tmp_path, monkeypatch, "a" * 40)["root"]
+    selection = root / "platform-pair-selection.json"
     first_selection = selection.read_bytes()
-    first_release = (office_root / "current").resolve(strict=True)
+    first_release = (root / "current").resolve(strict=True)
     assert (first_release / "payload").read_text() == "first release"
     assert (first_release / "payload-link").is_symlink()
-    run("a" * 40)
+    install(tmp_path, monkeypatch, "a" * 40)
     assert selection.read_bytes() == first_selection
     with pytest.raises(RuntimeError, match="upgrade requires"):
-        run("c" * 40)
+        install(tmp_path, monkeypatch, "c" * 40)
     assert selection.read_bytes() == first_selection
-    assert (office_root / "current").resolve(strict=True) == first_release
+    assert (root / "current").resolve(strict=True) == first_release
 
     # A power cut after one of the two selector writes must be resumable.
     selection.unlink()
-    run("a" * 40)
+    install(tmp_path, monkeypatch, "a" * 40)
     assert json.loads(selection.read_text())["release"] == str(first_release)
-    (office_root / "current").unlink()
-    run("a" * 40)
-    assert (office_root / "current").resolve(strict=True) == first_release
+    (root / "current").unlink()
+    install(tmp_path, monkeypatch, "a" * 40)
+    assert (root / "current").resolve(strict=True) == first_release
 
     selection.unlink()
-    (office_root / "current").unlink()
-    (office_root / ".current.new").symlink_to(Path("releases") / first_release.name)
+    (root / "current").unlink()
+    (root / ".current.new").symlink_to(Path("releases") / first_release.name)
     selection.with_name(".platform-pair-selection.new").write_bytes(first_selection)
-    run("a" * 40)
-    assert (office_root / "current").resolve(strict=True) == first_release
+    install(tmp_path, monkeypatch, "a" * 40)
+    assert (root / "current").resolve(strict=True) == first_release
     assert selection.read_bytes() == first_selection
+
+
+def test_stage_only_adds_a_release_without_touching_selectors(tmp_path, monkeypatch):
+    first = install(tmp_path, monkeypatch, "a" * 40)
+    (first["root"] / ".runtime.lock").unlink()
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    assert (first["root"] / "releases" / f"{'b'*40}-{'b'*40}").is_dir()
+    assert json.loads((first["root"] / "platform-pair-selection.json").read_text())["jax_platform_revision"] == "a" * 40
+    assert (first["root"] / "current").resolve().name == f"{'a'*40}-{'b'*40}"
+
+
+def test_stage_only_is_idempotent(tmp_path, monkeypatch):
+    first = install(tmp_path, monkeypatch, "a" * 40)
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    assert sorted(p.name for p in (first["root"] / "releases").iterdir()) == [f"{'a'*40}-{'b'*40}", f"{'b'*40}-{'b'*40}"]
+
+
+def test_stage_only_never_overwrites_a_tampered_staged_release(tmp_path, monkeypatch):
+    first = install(tmp_path, monkeypatch, "a" * 40)
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    staged = first["root"] / "releases" / f"{'b'*40}-{'b'*40}"
+    (staged / "pair-manifest.json").write_text('{"fixture":"tocado"}\n', encoding="utf-8")
+    with pytest.raises(RuntimeError, match="staged pair differs"):
+        install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    assert json.loads((staged / "pair-manifest.json").read_text()) == {"fixture": "tocado"}
+
+
+def test_stage_only_reports_an_existing_release_that_the_attestor_refuses(tmp_path, monkeypatch):
+    first = install(tmp_path, monkeypatch, "a" * 40)
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    staged = first["root"] / "releases" / f"{'b'*40}-{'b'*40}"
+    (staged / "tampered").write_text("", encoding="utf-8")
+    # Like the real attestor, this one refuses with an exception type of its own.
+    (first["root"] / "libexec/pair_artifact_readiness.py").write_text(
+        "from pathlib import Path\n"
+        "class Refusal(Exception):\n"
+        "    pass\n"
+        "def verify(release, **kwargs):\n"
+        "    if (Path(release) / 'tampered').exists():\n"
+        "        raise Refusal('pair artifact readiness: unsafe node')\n", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="staged pair differs") as failure:
+        install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    assert "pair artifact readiness: unsafe node" in str(failure.value.__cause__)
+    assert (staged / "tampered").exists()
+    assert json.loads((staged / "pair-manifest.json").read_text()) == {"fixture": True}
+
+
+def test_stage_only_reports_whether_it_copied_and_where(tmp_path, monkeypatch, capsys):
+    first = install(tmp_path, monkeypatch, "a" * 40)
+    release = first["root"] / "releases" / f"{'b'*40}-{'b'*40}"
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    install(tmp_path, monkeypatch, "b" * 40, "--stage-only")
+    assert capsys.readouterr().out.splitlines()[-2:] == [f"Office pair staged {release}",
+                                                        f"Office pair already staged {release}"]
