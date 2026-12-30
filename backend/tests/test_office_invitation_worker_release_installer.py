@@ -50,6 +50,9 @@ MARKER = ".jax-office-installer-test-root"
 WHEEL = "office_worker_probe-1.0-py3-none-any.whl"
 DIST_INFO = "office_worker_probe-1.0.dist-info"
 CLEAN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+# The interpreter the installer creates the venv with: the one running this suite, outside
+# any virtual environment.
+BASE_PYTHON = str(Path(getattr(sys, "_base_executable", sys.executable)).resolve())
 # Temporary directories the installer names: its trusted clones and the tree a
 # check extracts into.  Its exit trap removes both, whatever the exit.
 CLONE_GLOBS = ("/var/tmp/axioma-office-worker-source.*", "/var/tmp/axioma-office-worker-check.*")
@@ -61,12 +64,11 @@ INSTALLED = "root-owned invitation worker release installed; verify readiness be
 # paths it shares with Python are spliced in by _root_script().
 _ROOT_SCRIPT = r"""set -euo pipefail
 umask 022
-tree=$1 mode=$2 wheelhouse_mode=$3 revision=$4 installer=$5 prepared=$6 python_fallback=$7
+tree=$1 mode=$2 wheelhouse_mode=$3 revision=$4 installer=$5 prepared=$6 python=$7
 fail() { echo "test setup failed: $*" >&2; exit 90; }
 [[ $(id -u) == 0 ]] || fail 'not root'
-# The minimal PATH may carry no python3 (a container image keeps its own elsewhere): the
-# interpreter that runs pytest arrives as an argument, never through the environment.
-python=$(command -v python3 || echo "$python_fallback")
+# The interpreter that runs pytest builds the venv: it arrives as an argument, never through
+# the environment, and a python3 on the minimal PATH may lack ensurepip.
 [[ -n $python && -x $python ]] || fail 'no python3 interpreter to build the venv with'
 install -d -o root -g root -m 0755 "$tree" "$tree/opt" "$tree/opt/repo"
 : > "$tree/opt/@MARKER@"
@@ -183,7 +185,7 @@ def _install(case: SimpleNamespace, *, mode: str, wheelhouse_mode: str = "0755",
     command = [*case.root, "env", "-i", f"PATH={CLEAN_PATH}", "LANG=C.UTF-8",
                "unshare", "--mount", "--propagation", "private", "bash", "-s", "--",
                str(case.tree), mode, wheelhouse_mode, revision or prepared.revision, str(INSTALLER), str(prepared.prepared),
-               sys.executable]
+               BASE_PYTHON]
     done = subprocess.run(command, input=_root_script(), capture_output=True, text=True, check=False, timeout=600,
                           env={"PATH": CLEAN_PATH})
     lines = done.stdout.splitlines()
@@ -200,7 +202,7 @@ def test_the_installer_builds_from_a_lock_the_build_user_cannot_reach(case: Simp
     # The operator's lock sits under a directory only root crosses: pip reads the copy the
     # installer extracts from the audited revision, never that one.
     result = _install(case, mode="install")
-    assert result.rc == 0, result.stderr
+    assert result.rc == 0, result.stderr + result.stdout
     assert result.stdout.splitlines()[-1] == INSTALLED
     installed = case.tree / "opt" / RELEASE_NAME
     manifest = json.loads((installed / "release-manifest.json").read_text(encoding="utf-8"))
@@ -213,7 +215,7 @@ def test_the_installer_builds_from_a_lock_the_build_user_cannot_reach(case: Simp
 def test_check_passes_and_leaves_nothing(case: SimpleNamespace):
     before = [glob.glob(pattern) for pattern in CLONE_GLOBS]
     result = _install(case, mode="check")
-    assert result.rc == 0, result.stderr
+    assert result.rc == 0, result.stderr + result.stdout
     assert result.stdout.splitlines() == [CHECK_PASSED]
     assert not _release_written(case)
     assert [glob.glob(pattern) for pattern in CLONE_GLOBS] == before
