@@ -32,6 +32,7 @@ import os
 import shutil
 import stat
 import subprocess
+import sys
 import zipfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -60,10 +61,13 @@ INSTALLED = "root-owned invitation worker release installed; verify readiness be
 # paths it shares with Python are spliced in by _root_script().
 _ROOT_SCRIPT = r"""set -euo pipefail
 umask 022
-tree=$1 mode=$2 wheelhouse_mode=$3 revision=$4 installer=$5 prepared=$6
+tree=$1 mode=$2 wheelhouse_mode=$3 revision=$4 installer=$5 prepared=$6 python_fallback=$7
 fail() { echo "test setup failed: $*" >&2; exit 90; }
 [[ $(id -u) == 0 ]] || fail 'not root'
-python=$(command -v python3) || fail 'python3 is not installed'
+# The minimal PATH may carry no python3 (a container image keeps its own elsewhere): the
+# interpreter that runs pytest arrives as an argument, never through the environment.
+python=$(command -v python3 || echo "$python_fallback")
+[[ -n $python && -x $python ]] || fail 'no python3 interpreter to build the venv with'
 install -d -o root -g root -m 0755 "$tree" "$tree/opt" "$tree/opt/repo"
 : > "$tree/opt/@MARKER@"
 install -d -o root -g root -m "$wheelhouse_mode" "$tree/opt/wheelhouse"
@@ -178,7 +182,8 @@ def _install(case: SimpleNamespace, *, mode: str, wheelhouse_mode: str = "0755",
     prepared = _prepare(case.work, archived_lock=archived_lock)
     command = [*case.root, "env", "-i", f"PATH={CLEAN_PATH}", "LANG=C.UTF-8",
                "unshare", "--mount", "--propagation", "private", "bash", "-s", "--",
-               str(case.tree), mode, wheelhouse_mode, revision or prepared.revision, str(INSTALLER), str(prepared.prepared)]
+               str(case.tree), mode, wheelhouse_mode, revision or prepared.revision, str(INSTALLER), str(prepared.prepared),
+               sys.executable]
     done = subprocess.run(command, input=_root_script(), capture_output=True, text=True, check=False, timeout=600,
                           env={"PATH": CLEAN_PATH})
     lines = done.stdout.splitlines()
