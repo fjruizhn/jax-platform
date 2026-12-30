@@ -99,10 +99,17 @@ case $cmd in
     esac
     [[ $unit == *.timer && $current == active ]] && substate=waiting
     [[ $unit == axioma-office-migrate.service && $current == active ]] && substate=exited
+    # No service answers like this: with the switch on, the reading is not the one of a unit that stopped.
+    [[ ${JAX_OFFICE_PAIR_TEST_EMPTY_MAIN_PID:-} == "$unit" && $property == MainPID ]] && { echo; exit 0; }
     case $property in
       ActiveState) echo "$current" ;;
       SubState) echo "$substate" ;;
-      MainPID) if [[ $unit == axioma-office-backend.service ]]; then backend_pid; else echo 0; fi ;;
+      MainPID)
+        # Like systemd: a unit without a main process of its own, a timer for one,
+        # answers an empty value; a service answers its PID or 0.
+        if [[ $unit == *.timer ]]; then echo
+        elif [[ $unit == axioma-office-backend.service ]]; then backend_pid
+        else echo 0; fi ;;
       Result) echo "$result" ;;
       *) echo "fake: unexpected property $property" >&2; exit 2 ;;
     esac ;;
@@ -731,6 +738,17 @@ def test_a_unit_that_does_not_stop_cleanly_refuses_before_starting_anything(box)
     result = box.activate(JAX_OFFICE_PAIR_TEST_STOP_REFUSED="axioma-office-backend.service")
     assert result.returncode == 1 and "service did not stop cleanly: axioma-office-backend.service" in result.stderr
     # No journal exists yet: the way back is this same command, not a rollback.
+    assert "the Office services are stopped; rerun this command\n" in result.stderr and "--rollback" not in result.stderr
+    assert not box.started("axioma-office-migrate.service") and not box.journal_exists()
+    assert "stop axioma-office-migrate.service" not in _verbs(box)
+
+
+@requires_sudo
+def test_a_service_answering_an_empty_main_pid_is_not_read_as_stopped(box):
+    # The manager answers an empty MainPID for a timer, which has no process of its own.  On a
+    # service that is not the reading of a stop, and the stop gate refuses it.
+    result = box.activate(JAX_OFFICE_PAIR_TEST_EMPTY_MAIN_PID="axioma-office-backend.service")
+    assert result.returncode == 1 and "service did not stop cleanly: axioma-office-backend.service" in result.stderr
     assert "the Office services are stopped; rerun this command\n" in result.stderr and "--rollback" not in result.stderr
     assert not box.started("axioma-office-migrate.service") and not box.journal_exists()
     assert "stop axioma-office-migrate.service" not in _verbs(box)
