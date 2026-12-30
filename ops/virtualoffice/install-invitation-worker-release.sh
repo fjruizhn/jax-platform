@@ -44,6 +44,16 @@ while IFS= read -r -d '' path; do
   [[ -f $path || -d $path ]] || { echo 'wheelhouse contains special file' >&2; exit 1; }
 done < <(find "$WHEELHOUSE" -xdev -mindepth 1 -print0)
 grep -q -- '--hash=sha256:' "$LOCK" || { echo 'wheelhouse lock lacks SHA-256 hashes' >&2; exit 1; }
+# Root reads a path whatever its mode and whoever owns it; the build user does not.
+# What that user has to reach is asked of that user, before control is ceded to it.
+while IFS= read -r -d '' path; do
+  if [[ -d $path ]]; then
+    runuser -u "$BUILD_USER" -- test -r "$path" -a -x "$path" || { echo "build user $BUILD_USER cannot enter the wheelhouse: $path" >&2; exit 1; }
+  else
+    runuser -u "$BUILD_USER" -- test -r "$path" || { echo "build user $BUILD_USER cannot read the wheelhouse: $path" >&2; exit 1; }
+  fi
+done < <(find "$WHEELHOUSE" -xdev -print0)
+runuser -u "$BUILD_USER" -- "$PYTHON" --version >/dev/null 2>&1 || { echo "build user $BUILD_USER cannot run the interpreter: $PYTHON" >&2; exit 1; }
 parent=$(dirname "$RELEASE")
 install -d -o root -g root -m 0755 "$parent"
 [[ ! -L $parent && ! -L $RELEASE ]] || { echo 'release path symlink is forbidden' >&2; exit 1; }
@@ -73,10 +83,13 @@ while IFS= read -r -d '' link; do
   [[ $link == "$stage/backend/.venv/lib64" && $(readlink "$link") == lib ]] || unsafe_link=1
 done < <(find "$stage" -type l -print0)
 (( unsafe_link == 0 )) || { echo 'release symlink is forbidden' >&2; exit 1; }
+# pip reads the archived lock as the build user: the extracted tree has to let that user through.
+chmod 0755 "$stage"
+runuser -u "$BUILD_USER" -- test -r "$release_lock" || { echo "build user $BUILD_USER cannot read the archived lock: $release_lock" >&2; exit 1; }
 "$PYTHON" -m venv --copies "$stage/backend/.venv"
 chmod 0755 "$stage" "$stage/backend"
 chown -R "$BUILD_USER" "$stage/backend/.venv"
-runuser -u "$BUILD_USER" -- "$stage/backend/.venv/bin/pip" install --only-binary=:all: --no-index --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$LOCK"
+runuser -u "$BUILD_USER" -- "$stage/backend/.venv/bin/pip" install --only-binary=:all: --no-index --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$release_lock"
 runuser -u "$BUILD_USER" -- "$stage/backend/.venv/bin/pip" check
 lock_digest=$(sha256sum "$LOCK" | cut -d' ' -f1)
 wheelhouse_digest=$(cd "$WHEELHOUSE" && find . -type f -printf '%P\n' | LC_ALL=C sort | while IFS= read -r wheel; do sha256sum "$wheel"; done | sha256sum | cut -d' ' -f1)
