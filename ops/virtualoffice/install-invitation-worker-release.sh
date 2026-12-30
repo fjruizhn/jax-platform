@@ -72,7 +72,10 @@ check_build_user_reaches_inputs() {
       as_build_user test -r "$path" || refuse "build user $BUILD_USER cannot read the wheelhouse: $path" 1
     fi
   done < <(find "$WHEELHOUSE" -xdev -print0)
-  as_build_user "$PYTHON" --version >/dev/null 2>&1 || refuse "build user $BUILD_USER cannot run the interpreter: $PYTHON" 1
+  # --version loads the binary and the libraries it links; the virtual environment is created
+  # with the standard library, and pip runs it as the build user.
+  "$PYTHON" -I -c 'import venv, ensurepip' >/dev/null 2>&1 || refuse "cannot create a virtual environment with $PYTHON" 1
+  as_build_user "$PYTHON" -I -c 'import encodings, ssl' >/dev/null 2>&1 || refuse "build user $BUILD_USER cannot load the standard library of $PYTHON" 1
 }
 
 require_units_stopped() {  # $1: what the run is about to do to the release
@@ -143,7 +146,7 @@ if [[ $CHECK_ONLY == 1 ]]; then
   echo 'invitation worker release check passed'
   exit 0
 fi
-"$PYTHON" -m venv --copies "$stage/backend/.venv"
+"$PYTHON" -I -m venv --copies "$stage/backend/.venv"
 chmod 0755 "$stage" "$stage/backend"
 chown -R "$BUILD_USER" "$stage/backend/.venv"
 runuser -u "$BUILD_USER" -- "$stage/backend/.venv/bin/pip" install --only-binary=:all: --no-index --find-links "$WHEELHOUSE" --require-hashes --no-deps -r "$release_lock"

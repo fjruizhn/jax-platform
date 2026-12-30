@@ -18,8 +18,12 @@ The build user is ``nobody``: it exists on every Linux host and its home is
 lives under that mounted ``/opt`` and is named by its ``/opt`` path: the
 ancestors of pytest's ``tmp_path`` are ``0700``, and no other user crosses them.
 The interpreter the installer builds the venv with is bound into that tree as
-well (``/opt/suite-python``): the one running this suite may sit under ``/opt``
-itself, as in a CI toolcache, or behind a directory only its owner crosses.
+well (``/opt/suite-python``, read-only): the one running this suite may sit
+under ``/opt`` itself, as in a CI toolcache, or behind a directory only its
+owner crosses.  An interpreter that names its shared libraries by an absolute
+path of its own that neither the tree nor the build user can reach still fails
+here, by name: that is the harness, not the installer.  Outside the tree the
+installer writes and removes nothing but its own temporaries under ``/var/tmp``.
 
 These tests fail, they never skip: a host without root (``sudo -n``), ``unshare``,
 ``runuser`` or ``git`` cannot say whether the installer's contract holds.
@@ -27,7 +31,6 @@ These tests fail, they never skip: a host without root (``sudo -n``), ``unshare`
 from __future__ import annotations
 
 import base64
-import glob
 import hashlib
 import io
 import json
@@ -53,13 +56,18 @@ MARKER = ".jax-office-installer-test-root"
 WHEEL = "office_worker_probe-1.0-py3-none-any.whl"
 DIST_INFO = "office_worker_probe-1.0.dist-info"
 CLEAN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
+CLEAN_ENV = {"PATH": CLEAN_PATH, "LANG": "C.UTF-8"}
 # Where the tree carries the interpreter the installer creates the venv with.  The tree covers
 # /opt, so an interpreter under /opt (a CI toolcache) would be gone, and one behind a 0700
 # home is out of the build user's reach: its prefix is bound under a 0755 directory instead.
 SUITE_PYTHON = "/opt/suite-python"
-# Temporary directories the installer names: its trusted clones and the tree a
-# check extracts into.  Its exit trap removes both, whatever the exit.
-CLONE_GLOBS = ("/var/tmp/axioma-office-worker-source.*", "/var/tmp/axioma-office-worker-check.*")
+# Temporary directories the installer names: its trusted clones and the tree a check extracts
+# into.  Its exit trap removes both, whatever the exit.
+TEMPORARY_PREFIXES = ("axioma-office-worker-source.", "axioma-office-worker-check.")
+# Stand-ins for an interpreter that fails one of the two questions the installer asks of it:
+# whether it creates a virtual environment, and whether the build user loads its standard
+# library.  Scripts, because the real one cannot be made to fail just one of the two.
+FAKE_PYTHON = "/opt/fake-python/bin/python3"
 CHECK_PASSED = "invitation worker release check passed"
 INSTALLED = "root-owned invitation worker release installed; verify readiness before enabling the timer"
 
@@ -68,7 +76,7 @@ INSTALLED = "root-owned invitation worker release installed; verify readiness be
 # paths it shares with Python are spliced in by _root_script().
 _ROOT_SCRIPT = r"""set -euo pipefail
 umask 022
-tree=$1 mode=$2 wheelhouse_mode=$3 revision=$4 installer=$5 prepared=$6 python_prefix=$7 python_name=$8
+tree=$1 mode=$2 wheelhouse_mode=$3 revision=$4 installer=$5 prepared=$6 python_prefix=$7 python_name=$8 python_kind=$9
 fail() { echo "test setup failed: $*" >&2; exit 90; }
 [[ $(id -u) == 0 ]] || fail 'not root'
 # The interpreter builds the venv as root would in production, and the build user has to run
@@ -84,24 +92,45 @@ cp -r "$prepared/src" "$tree/opt/repo/src"
 chown -R root:root "$tree/opt/repo"
 git clone -q --bare "$tree/opt/repo/src" "$tree/opt/repo/origin.git"
 # Bound before the tree covers /opt, and carried over by --rbind: a plain bind of the tree
-# would leave it behind.
+# would leave it behind.  Read-only: nothing the installer runs may write the suite's Python.
 mount --bind "$python_prefix" "$tree@SUITE_PYTHON@"
+mount -o remount,ro,bind "$tree@SUITE_PYTHON@"
 if [[ $python_prefix == /opt/* ]]; then
-  # An interpreter under /opt may name its shared libraries by that absolute path: its top
-  # directory stays in the tree, read-only.
-  rest=${python_prefix#/opt/}
-  python_top="/opt/${rest%%/*}"
-  install -d -o root -g root -m 0755 "$tree$python_top"
-  mount --bind "$python_top" "$tree$python_top"
-  mount -o remount,ro,bind "$tree$python_top"
+  # An interpreter under /opt may name its shared libraries by that absolute path: its lib
+  # directory stays in the tree, read-only, under the same name.
+  install -d -o root -g root -m 0755 "$tree$python_prefix/lib"
+  mount --bind "$python_prefix/lib" "$tree$python_prefix/lib"
+  mount -o remount,ro,bind "$tree$python_prefix/lib"
 fi
+python=@SUITE_PYTHON@/bin/$python_name
+case $python_kind in
+  suite) ;;
+  # The real interpreter where only root crosses.
+  private)
+    install -d -o root -g root -m 0700 "$tree/opt/private/python"
+    mount --bind "$python_prefix" "$tree/opt/private/python"
+    mount -o remount,ro,bind "$tree/opt/private/python"
+    python=/opt/private/python/bin/$python_name ;;
+  no-venv|no-stdlib)
+    install -d -o root -g root -m 0755 "$tree@FAKE_PYTHON_DIR@"
+    if [[ $python_kind == no-venv ]]; then
+      printf '%s\n' '#!/bin/sh' 'exit 1' > "$tree@FAKE_PYTHON@"
+    else
+      # Root passes, and so does a bare --version: only the build user's import fails.
+      printf '%s\n' '#!/bin/sh' '[ "$(id -u)" = 0 ] && exit 0' '[ "${1:-}" = --version ] && exit 0' 'exit 1' \
+        > "$tree@FAKE_PYTHON@"
+    fi
+    chmod 0755 "$tree@FAKE_PYTHON@"
+    python=@FAKE_PYTHON@ ;;
+  *) fail "unknown interpreter kind: $python_kind" ;;
+esac
 mount --rbind "$tree/opt" /opt
 [[ -e /opt/@MARKER@ ]] || fail '/opt is not the tree of this test: the real /opt was not replaced'
-[[ -x @SUITE_PYTHON@/bin/$python_name ]] || fail 'the interpreter is not in the tree'
+[[ -x $python ]] || fail 'the interpreter is not in the tree'
 arguments=()
 if [[ $mode == check ]]; then arguments=(--check); fi
 "$installer" "${arguments[@]}" --release @RELEASE@ --revision "$revision" --wheelhouse /opt/wheelhouse \
-  --lock /opt/private/worker-requirements.lock --origin /opt/repo/origin.git --python "@SUITE_PYTHON@/bin/$python_name" \
+  --lock /opt/private/worker-requirements.lock --origin /opt/repo/origin.git --python "$python" \
   --build-user nobody </dev/null && rc=0 || rc=$?
 echo "rc=$rc"
 exit "$rc"
@@ -110,7 +139,8 @@ exit "$rc"
 
 def _root_script() -> str:
     script = _ROOT_SCRIPT
-    for token, value in (("@MARKER@", MARKER), ("@WHEEL@", WHEEL), ("@RELEASE@", RELEASE), ("@SUITE_PYTHON@", SUITE_PYTHON)):
+    for token, value in (("@MARKER@", MARKER), ("@WHEEL@", WHEEL), ("@RELEASE@", RELEASE), ("@SUITE_PYTHON@", SUITE_PYTHON),
+                         ("@FAKE_PYTHON_DIR@", str(Path(FAKE_PYTHON).parent)), ("@FAKE_PYTHON@", FAKE_PYTHON)):
         script = script.replace(token, value)
     return script
 
@@ -119,14 +149,14 @@ _interpreters: dict[tuple[str, ...], tuple[str, str]] = {}
 
 
 def _interpreter(root: list[str]) -> tuple[str, str]:
-    """The prefix and the executable name of a Python here that can build a virtual environment
-    with pip, checked as root, the way the installer does; fails by name where none can.
+    """The prefix and the executable name of a Python here that can create a virtual environment
+    with pip, asked as root the way the installer asks; fails by name where none can.
 
     The interpreter running this suite (outside any virtual environment) comes first."""
     if tuple(root) in _interpreters:
         return _interpreters[tuple(root)]
     tried: list[str] = []
-    for candidate in (getattr(sys, "_base_executable", None), sys.executable, shutil.which("python3"),
+    for candidate in (getattr(sys, "_base_executable", None), sys.executable, shutil.which("python3", path=CLEAN_PATH),
                       "/usr/bin/python3", "/usr/local/bin/python3"):
         if not candidate or not Path(candidate).is_file():
             continue
@@ -134,23 +164,24 @@ def _interpreter(root: list[str]) -> tuple[str, str]:
         if path in tried:
             continue
         tried.append(path)
-        imports = subprocess.run([*root, path, "-c", "import venv, ensurepip"], capture_output=True, text=True, check=False)
-        if imports.returncode != 0:
+        asked = subprocess.run([*root, path, "-I", "-c", "import venv, ensurepip"], capture_output=True, check=False, env=CLEAN_ENV)
+        if asked.returncode != 0:
             continue
-        prefix = subprocess.run([path, "-c", "import sys; print(sys.prefix)"], capture_output=True, text=True, check=True)
+        prefix = subprocess.run([path, "-I", "-c", "import sys; print(sys.prefix)"], capture_output=True, text=True,
+                                check=True, env=CLEAN_ENV)
         _interpreters[tuple(root)] = (prefix.stdout.strip(), Path(path).name)
         return _interpreters[tuple(root)]
-    pytest.fail(f"no Python on this host can build a virtual environment with pip, which the real installer needs; tried {tried}")
+    pytest.fail(f"no Python on this host can create a virtual environment with pip, which the real installer needs; tried {tried}")
 
 
 def _how_to_be_root() -> list[str]:
     """The prefix that makes a command root here; fails by name where nothing can."""
     for tool in ("unshare", "runuser", "git", "mount"):
-        if shutil.which(tool) is None:
+        if shutil.which(tool, path=CLEAN_PATH) is None:
             pytest.fail(f"{tool} is not installed: the real installer cannot be run as root on this host")
     if os.geteuid() == 0:
         return []
-    if shutil.which("sudo") is None or subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False).returncode != 0:
+    if shutil.which("sudo", path=CLEAN_PATH) is None or subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False).returncode != 0:
         pytest.fail("the real installer runs as root and this user has no passwordless sudo: run the suite as root or grant sudo -n")
     return ["sudo", "-n"]
 
@@ -184,7 +215,7 @@ def _lock(digest: str) -> bytes:
 
 
 def _git(*arguments: str, cwd: Path) -> str:
-    done = subprocess.run(["git", *arguments], cwd=cwd, capture_output=True, text=True, check=False)
+    done = subprocess.run(["git", *arguments], cwd=cwd, capture_output=True, text=True, check=False, env=CLEAN_ENV)
     assert done.returncode == 0, f"git {' '.join(arguments)} in {cwd} failed: {done.stderr}"
     return done.stdout
 
@@ -225,24 +256,39 @@ def case(tmp_path: Path, request: pytest.FixtureRequest) -> SimpleNamespace:
 
 
 def _install(case: SimpleNamespace, *, mode: str, wheelhouse_mode: str = "0755",
-             archived_lock: bytes | None = None, revision: str | None = None) -> SimpleNamespace:
-    """Run the real installer once on a fresh case; ``rc`` is the installer's own exit status."""
+             archived_lock: bytes | None = None, revision: str | None = None, python: str = "suite") -> SimpleNamespace:
+    """Run the real installer once on a fresh case; ``rc`` is the installer's own exit status.
+
+    ``python`` is the interpreter it is given: ``suite``, or one of the stand-ins of _ROOT_SCRIPT."""
     prepared = _prepare(case.work, archived_lock=archived_lock)
     python_prefix, python_name = _interpreter(case.root)
     command = [*case.root, "env", "-i", f"PATH={CLEAN_PATH}", "LANG=C.UTF-8",
                "unshare", "--mount", "--propagation", "private", "bash", "-s", "--",
                str(case.tree), mode, wheelhouse_mode, revision or prepared.revision, str(INSTALLER), str(prepared.prepared),
-               python_prefix, python_name]
-    done = subprocess.run(command, input=_root_script(), capture_output=True, text=True, check=False, timeout=600,
-                          env={"PATH": CLEAN_PATH})
-    lines = done.stdout.splitlines()
+               python_prefix, python_name, python]
+    # A session of its own: a run that will not end is killed whole, root processes included.
+    process = subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               text=True, start_new_session=True)
+    try:
+        stdout, stderr = process.communicate(_root_script(), timeout=600)
+    except subprocess.TimeoutExpired:
+        subprocess.run([*case.root, "pkill", "-KILL", "-s", str(process.pid)], capture_output=True, check=False)
+        stdout, stderr = process.communicate()
+        pytest.fail(f"the installer did not end in 600 s and was killed:\n{stderr}\n{stdout}")
+    lines = stdout.splitlines()
     if not lines or not lines[-1].startswith("rc="):
-        pytest.fail(f"the root script did not reach the installer (exit {done.returncode}):\n{done.stderr}\n{done.stdout}")
-    return SimpleNamespace(prepared=prepared, rc=int(lines[-1].removeprefix("rc=")), stdout="\n".join(lines[:-1]), stderr=done.stderr)
+        pytest.fail(f"the root script did not reach the installer (exit {process.returncode}):\n{stderr}\n{stdout}")
+    return SimpleNamespace(prepared=prepared, rc=int(lines[-1].removeprefix("rc=")), stdout="\n".join(lines[:-1]), stderr=stderr)
 
 
 def _release_written(case: SimpleNamespace) -> bool:
     return (case.tree / "opt" / RELEASE_NAME).exists()
+
+
+def _leftovers() -> list[str]:
+    """What the installer may have left under /var/tmp; a directory the test user cannot list
+    fails here instead of reading as empty."""
+    return sorted(entry for entry in os.listdir("/var/tmp") if entry.startswith(TEMPORARY_PREFIXES))
 
 
 def test_the_installer_builds_from_a_lock_the_build_user_cannot_reach(case: SimpleNamespace):
@@ -260,18 +306,47 @@ def test_the_installer_builds_from_a_lock_the_build_user_cannot_reach(case: Simp
 
 
 def test_check_passes_and_leaves_nothing(case: SimpleNamespace):
-    before = [glob.glob(pattern) for pattern in CLONE_GLOBS]
+    before = _leftovers()
     result = _install(case, mode="check")
     assert result.rc == 0, result.stderr + result.stdout
     assert result.stdout.splitlines() == [CHECK_PASSED]
     assert not _release_written(case)
-    assert [glob.glob(pattern) for pattern in CLONE_GLOBS] == before
+    assert _leftovers() == before
 
 
 def test_check_refuses_a_wheelhouse_the_build_user_cannot_read(case: SimpleNamespace):
     result = _install(case, mode="check", wheelhouse_mode="0700")
     assert result.rc != 0
-    assert "nobody" in result.stderr and "wheelhouse" in result.stderr
+    assert "build user nobody cannot " in result.stderr and "wheelhouse" in result.stderr
+    assert not _release_written(case)
+
+
+def test_the_install_refuses_a_wheelhouse_the_build_user_cannot_read(case: SimpleNamespace):
+    # The installation asks the build user too, before it builds or replaces anything.
+    result = _install(case, mode="install", wheelhouse_mode="0700")
+    assert result.rc != 0
+    assert "build user nobody cannot " in result.stderr and "wheelhouse" in result.stderr
+    assert not _release_written(case)
+
+
+def test_check_refuses_an_interpreter_the_build_user_cannot_reach(case: SimpleNamespace):
+    result = _install(case, mode="check", python="private")
+    assert result.rc != 0
+    assert f"build user nobody cannot load the standard library of /opt/private/python/bin/" in result.stderr
+    assert not _release_written(case)
+
+
+def test_check_refuses_an_interpreter_that_cannot_create_a_venv(case: SimpleNamespace):
+    result = _install(case, mode="check", python="no-venv")
+    assert result.rc != 0
+    assert f"cannot create a virtual environment with {FAKE_PYTHON}" in result.stderr
+    assert not _release_written(case)
+
+
+def test_check_refuses_an_interpreter_whose_standard_library_the_build_user_cannot_load(case: SimpleNamespace):
+    result = _install(case, mode="check", python="no-stdlib")
+    assert result.rc != 0
+    assert f"build user nobody cannot load the standard library of {FAKE_PYTHON}" in result.stderr
     assert not _release_written(case)
 
 

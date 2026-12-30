@@ -212,7 +212,10 @@ PY
 ) || { echo 'the Office runtime environment cannot be read' >&2; exit 1; }
 [[ -n $BIND && -n $PORT ]] || { echo 'the Office runtime environment cannot be read' >&2; exit 1; }
 # The installer of the worker release checks its inputs, the build user and the origin before
-# anything is stopped: a refusal here costs a rerun, not an Office at a standstill.  It runs
+# anything is stopped, asking the build user itself what only that user can lose on the way:
+# the wheelhouse, and an interpreter whose standard library it can load.  A refusal here costs
+# a rerun, not an Office at a standstill; what step 12 can still lose afterwards -- the origin
+# answering again, the disk, pip -- ends in RECOVERY_REQUIRED like any other step.  It runs
 # once require_tool has made sure the installer is root's and of the audited mode.  Only a
 # run that reaches step 12 asks: a rollback never does, and --skip-workers skips it.
 if [[ $rollback == 0 && $skip_workers == 0 ]]; then

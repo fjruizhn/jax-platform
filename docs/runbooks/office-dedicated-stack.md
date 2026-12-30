@@ -901,10 +901,13 @@ Si quedó apagado, se repone en el orden del paso 12 del activador: primero el
 release de los trabajadores (con `--skip-workers` nunca se instaló, y las dos
 compuertas siguientes se niegan mientras su manifest nombre otra revisión),
 después el runtime de entrega y al final el temporizador. `WHEELHOUSE` es el del
-punto 5:
+punto 5. La primera línea es el `--check` que el activador corre en su paso 1:
+pregunta al usuario de construcción lo que la instalación le pedirá y no toca
+nada; si se niega, su causa sale antes de que nada cambie.
 
 ```bash
 set -euo pipefail
+sudo "$SOURCE/ops/virtualoffice/install-invitation-worker-release.sh" --check --release /opt/axioma-office-dedicated-delivery --revision "$SHA" --wheelhouse "$WHEELHOUSE" --lock "$SOURCE/ops/virtualoffice/worker-requirements.lock"
 sudo "$SOURCE/ops/virtualoffice/install-invitation-worker-release.sh" --release /opt/axioma-office-dedicated-delivery --revision "$SHA" --wheelhouse "$WHEELHOUSE" --lock "$SOURCE/ops/virtualoffice/worker-requirements.lock"
 sudo "$SOURCE/ops/virtualoffice/install-office-delivery-runtime.sh" --source "$SOURCE" --revision "$SHA"
 sudo "$SOURCE/ops/virtualoffice/enable-office-delivery-timer.sh" --source "$SOURCE" --revision "$SHA"
