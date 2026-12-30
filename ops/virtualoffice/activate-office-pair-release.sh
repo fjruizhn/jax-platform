@@ -287,7 +287,7 @@ read_unit() {  # $1 unit
   unit_property SubState "$1"; sub=$property_value
   unit_property MainPID "$1"
   # A timer has no process of its own and the manager answers an empty MainPID: that is
-  # the reading of the 0 of a stopped service.  Any other unit answers a number.
+  # the reading of the 0 of a stopped service.  Any other unit keeps the answer as read.
   if [[ $1 == *.timer ]]; then pid=${property_value:-0}; else pid=$property_value; fi
   unit_property Result "$1"; result=$property_value
 }
