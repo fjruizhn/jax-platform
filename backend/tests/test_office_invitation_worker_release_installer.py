@@ -180,6 +180,10 @@ def _how_to_be_root() -> list[str]:
     for tool in ("unshare", "runuser", "git", "mount"):
         if shutil.which(tool, path=CLEAN_PATH) is None:
             pytest.fail(f"{tool} is not installed: the real installer cannot be run as root on this host")
+    # A run that will not end is killed by its session, and only pkill can do that: without it the
+    # kill would reach the direct child alone and the pipes would never close.
+    if shutil.which("pkill", path=CLEAN_PATH) is None:
+        pytest.fail("pkill is not installed: an installer run that does not end could not be killed by its session here")
     if os.geteuid() == 0:
         return []
     if shutil.which("sudo", path=CLEAN_PATH) is None or subprocess.run(["sudo", "-n", "true"], capture_output=True, check=False).returncode != 0:
@@ -273,11 +277,10 @@ def _install(case: SimpleNamespace, *, mode: str, wheelhouse_mode: str = "0755",
     try:
         stdout, stderr = process.communicate(_root_script(), timeout=600)
     except subprocess.TimeoutExpired:
-        if shutil.which("pkill", path=CLEAN_PATH) is None:
-            process.kill()
-            stdout, stderr = process.communicate()
-            pytest.fail(f"the installer did not end in 600 s and pkill is not installed to kill its session:\n{stderr}\n{stdout}")
-        subprocess.run([*case.root, "pkill", "-KILL", "-s", str(process.pid)], capture_output=True, check=False)
+        # The pkill of the clean PATH, the one _how_to_be_root() asked for, not what the test user's PATH resolves to.
+        pkill = shutil.which("pkill", path=CLEAN_PATH)
+        assert pkill is not None, "pkill is installed: _how_to_be_root() asked for it"
+        subprocess.run([*case.root, pkill, "-KILL", "-s", str(process.pid)], capture_output=True, check=False)
         stdout, stderr = process.communicate()
         pytest.fail(f"the installer did not end in 600 s and was killed:\n{stderr}\n{stdout}")
     lines = stdout.splitlines()

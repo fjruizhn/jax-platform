@@ -72,8 +72,9 @@ check_build_user_reaches_inputs() {
       as_build_user test -r "$path" || refuse "build user $BUILD_USER cannot read the wheelhouse: $path" 1
     fi
   done < <(find "$WHEELHOUSE" -xdev -print0)
-  # The virtual environment is created with the standard library and pip, which imports ssl
-  # even without an index, runs it as the build user: both are asked for before control is ceded.
+  # The virtual environment is created from the standard library, and pip then runs as the build user,
+  # which is asked for what only that user can lose on the way: ssl makes it load an extension module
+  # and the OpenSSL libraries, which encodings, pure Python, never touches.
   "$PYTHON" -I -c 'import venv, ensurepip' >/dev/null 2>&1 || refuse "cannot create a virtual environment with $PYTHON" 1
   as_build_user "$PYTHON" -I -c 'import encodings, ssl' >/dev/null 2>&1 || refuse "build user $BUILD_USER cannot run $PYTHON or load its standard library" 1
 }
