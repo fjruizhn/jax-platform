@@ -17,6 +17,9 @@ The build user is ``nobody``: it exists on every Linux host and its home is
 ``/nonexistent``, like ``jaxbuild``.  Everything the build user has to reach
 lives under that mounted ``/opt`` and is named by its ``/opt`` path: the
 ancestors of pytest's ``tmp_path`` are ``0700``, and no other user crosses them.
+The interpreter the installer builds the venv with is bound into that tree as
+well (``/opt/suite-python``): the one running this suite may sit under ``/opt``
+itself, as in a CI toolcache, or behind a directory only its owner crosses.
 
 These tests fail, they never skip: a host without root (``sudo -n``), ``unshare``,
 ``runuser`` or ``git`` cannot say whether the installer's contract holds.
@@ -50,9 +53,10 @@ MARKER = ".jax-office-installer-test-root"
 WHEEL = "office_worker_probe-1.0-py3-none-any.whl"
 DIST_INFO = "office_worker_probe-1.0.dist-info"
 CLEAN_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
-# The interpreter the installer creates the venv with: the one running this suite, outside
-# any virtual environment.
-BASE_PYTHON = str(Path(getattr(sys, "_base_executable", sys.executable)).resolve())
+# Where the tree carries the interpreter the installer creates the venv with.  The tree covers
+# /opt, so an interpreter under /opt (a CI toolcache) would be gone, and one behind a 0700
+# home is out of the build user's reach: its prefix is bound under a 0755 directory instead.
+SUITE_PYTHON = "/opt/suite-python"
 # Temporary directories the installer names: its trusted clones and the tree a
 # check extracts into.  Its exit trap removes both, whatever the exit.
 CLONE_GLOBS = ("/var/tmp/axioma-office-worker-source.*", "/var/tmp/axioma-office-worker-check.*")
@@ -64,13 +68,13 @@ INSTALLED = "root-owned invitation worker release installed; verify readiness be
 # paths it shares with Python are spliced in by _root_script().
 _ROOT_SCRIPT = r"""set -euo pipefail
 umask 022
-tree=$1 mode=$2 wheelhouse_mode=$3 revision=$4 installer=$5 prepared=$6 python=$7
+tree=$1 mode=$2 wheelhouse_mode=$3 revision=$4 installer=$5 prepared=$6 python_prefix=$7 python_name=$8
 fail() { echo "test setup failed: $*" >&2; exit 90; }
 [[ $(id -u) == 0 ]] || fail 'not root'
-# The interpreter that runs pytest builds the venv: it arrives as an argument, never through
-# the environment, and a python3 on the minimal PATH may lack ensurepip.
-[[ -n $python && -x $python ]] || fail 'no python3 interpreter to build the venv with'
-install -d -o root -g root -m 0755 "$tree" "$tree/opt" "$tree/opt/repo"
+# The interpreter builds the venv as root would in production, and the build user has to run
+# it too: it arrives as arguments, never through the environment.
+[[ -d $python_prefix && -n $python_name ]] || fail 'no python interpreter arrived to build the venv with'
+install -d -o root -g root -m 0755 "$tree" "$tree/opt" "$tree/opt/repo" "$tree@SUITE_PYTHON@"
 : > "$tree/opt/@MARKER@"
 install -d -o root -g root -m "$wheelhouse_mode" "$tree/opt/wheelhouse"
 install -d -o root -g root -m 0700 "$tree/opt/private"
@@ -79,12 +83,26 @@ install -o root -g root -m 0644 "$prepared/lock" "$tree/opt/private/worker-requi
 cp -r "$prepared/src" "$tree/opt/repo/src"
 chown -R root:root "$tree/opt/repo"
 git clone -q --bare "$tree/opt/repo/src" "$tree/opt/repo/origin.git"
-mount --bind "$tree/opt" /opt
+# Bound before the tree covers /opt, and carried over by --rbind: a plain bind of the tree
+# would leave it behind.
+mount --bind "$python_prefix" "$tree@SUITE_PYTHON@"
+if [[ $python_prefix == /opt/* ]]; then
+  # An interpreter under /opt may name its shared libraries by that absolute path: its top
+  # directory stays in the tree, read-only.
+  rest=${python_prefix#/opt/}
+  python_top="/opt/${rest%%/*}"
+  install -d -o root -g root -m 0755 "$tree$python_top"
+  mount --bind "$python_top" "$tree$python_top"
+  mount -o remount,ro,bind "$tree$python_top"
+fi
+mount --rbind "$tree/opt" /opt
 [[ -e /opt/@MARKER@ ]] || fail '/opt is not the tree of this test: the real /opt was not replaced'
+[[ -x @SUITE_PYTHON@/bin/$python_name ]] || fail 'the interpreter is not in the tree'
 arguments=()
 if [[ $mode == check ]]; then arguments=(--check); fi
 "$installer" "${arguments[@]}" --release @RELEASE@ --revision "$revision" --wheelhouse /opt/wheelhouse \
-  --lock /opt/private/worker-requirements.lock --origin /opt/repo/origin.git --python "$python" --build-user nobody </dev/null && rc=0 || rc=$?
+  --lock /opt/private/worker-requirements.lock --origin /opt/repo/origin.git --python "@SUITE_PYTHON@/bin/$python_name" \
+  --build-user nobody </dev/null && rc=0 || rc=$?
 echo "rc=$rc"
 exit "$rc"
 """
@@ -92,9 +110,37 @@ exit "$rc"
 
 def _root_script() -> str:
     script = _ROOT_SCRIPT
-    for token, value in (("@MARKER@", MARKER), ("@WHEEL@", WHEEL), ("@RELEASE@", RELEASE)):
+    for token, value in (("@MARKER@", MARKER), ("@WHEEL@", WHEEL), ("@RELEASE@", RELEASE), ("@SUITE_PYTHON@", SUITE_PYTHON)):
         script = script.replace(token, value)
     return script
+
+
+_interpreters: dict[tuple[str, ...], tuple[str, str]] = {}
+
+
+def _interpreter(root: list[str]) -> tuple[str, str]:
+    """The prefix and the executable name of a Python here that can build a virtual environment
+    with pip, checked as root, the way the installer does; fails by name where none can.
+
+    The interpreter running this suite (outside any virtual environment) comes first."""
+    if tuple(root) in _interpreters:
+        return _interpreters[tuple(root)]
+    tried: list[str] = []
+    for candidate in (getattr(sys, "_base_executable", None), sys.executable, shutil.which("python3"),
+                      "/usr/bin/python3", "/usr/local/bin/python3"):
+        if not candidate or not Path(candidate).is_file():
+            continue
+        path = str(Path(candidate).resolve())
+        if path in tried:
+            continue
+        tried.append(path)
+        imports = subprocess.run([*root, path, "-c", "import venv, ensurepip"], capture_output=True, text=True, check=False)
+        if imports.returncode != 0:
+            continue
+        prefix = subprocess.run([path, "-c", "import sys; print(sys.prefix)"], capture_output=True, text=True, check=True)
+        _interpreters[tuple(root)] = (prefix.stdout.strip(), Path(path).name)
+        return _interpreters[tuple(root)]
+    pytest.fail(f"no Python on this host can build a virtual environment with pip, which the real installer needs; tried {tried}")
 
 
 def _how_to_be_root() -> list[str]:
@@ -182,10 +228,11 @@ def _install(case: SimpleNamespace, *, mode: str, wheelhouse_mode: str = "0755",
              archived_lock: bytes | None = None, revision: str | None = None) -> SimpleNamespace:
     """Run the real installer once on a fresh case; ``rc`` is the installer's own exit status."""
     prepared = _prepare(case.work, archived_lock=archived_lock)
+    python_prefix, python_name = _interpreter(case.root)
     command = [*case.root, "env", "-i", f"PATH={CLEAN_PATH}", "LANG=C.UTF-8",
                "unshare", "--mount", "--propagation", "private", "bash", "-s", "--",
                str(case.tree), mode, wheelhouse_mode, revision or prepared.revision, str(INSTALLER), str(prepared.prepared),
-               BASE_PYTHON]
+               python_prefix, python_name]
     done = subprocess.run(command, input=_root_script(), capture_output=True, text=True, check=False, timeout=600,
                           env={"PATH": CLEAN_PATH})
     lines = done.stdout.splitlines()
