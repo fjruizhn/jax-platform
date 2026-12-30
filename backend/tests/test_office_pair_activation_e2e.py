@@ -1125,6 +1125,13 @@ def _worker_release_calls(box: Box) -> list[list[str]]:
     return [call for call in box.calls() if call[0] == str(box.worker_release)]
 
 
+def _worker_check_call(box: Box, wheelhouse: Path) -> list[str]:
+    """The call the activator owes the installer: the arguments of step 12 behind --check."""
+    return [str(box.worker_release), "--check", "--release", str(box.root.resolve() / "axioma-office-dedicated-delivery"),
+            "--revision", "b" * 40, "--wheelhouse", str(wheelhouse),
+            "--lock", str(box.source / "ops" / "virtualoffice" / "worker-requirements.lock")]
+
+
 @requires_sudo
 def test_the_worker_installer_is_checked_before_anything_is_stopped(box):
     wheelhouse = box.work / "wheelhouse"
@@ -1133,14 +1140,13 @@ def test_the_worker_installer_is_checked_before_anything_is_stopped(box):
     assert result.returncode == 0, result.stderr
     calls = box.calls()
     check = _position(calls, "install-invitation-worker-release.sh", "--check")
-    assert calls[check] == [
-        str(box.worker_release), "--check", "--release", str(box.root.resolve() / "axioma-office-dedicated-delivery"),
-        "--revision", "b" * 40, "--wheelhouse", str(wheelhouse), "--lock", str(box.source / "ops" / "virtualoffice" / "worker-requirements.lock")]
+    expected = _worker_check_call(box, wheelhouse)
+    assert calls[check] == expected
     # Nothing that changes a unit comes before it, and the build at step 12 repeats its arguments.
     assert not any(call[0] == str(box.systemctl) and call[1] != "show" for call in calls[:check])
     install = _position(calls, "install-invitation-worker-release.sh", "--release")
     assert _position(calls, "/systemctl", "stop") < install
-    assert calls[install] == calls[check][:1] + calls[check][2:]
+    assert calls[install] == expected[:1] + expected[2:]
 
 
 @requires_sudo
@@ -1150,10 +1156,10 @@ def test_a_refused_worker_check_stops_nothing(box):
     result = box.activate(skip_workers=False, extra=["--worker-wheelhouse", str(wheelhouse)],
                           JAX_OFFICE_PAIR_TEST_WORKER_CHECK_REFUSED="1")
     assert result.returncode == 2
-    # The installer's cause, then the line of the activator.
+    # The installer's cause, then the line of the activator; and the check is the only call anything recorded.
     assert result.stderr.splitlines()[-2:] == ["simulated worker check refusal",
                                                "invitation worker check refused; nothing was stopped by this run"]
-    assert box.calls() == [[str(box.worker_release), "--check"]]
+    assert box.calls() == [_worker_check_call(box, wheelhouse)]
     assert not box.stopped_anything() and not box.journal_exists()
     assert box.selection()["jax_platform_revision"] == "a" * 40
 
