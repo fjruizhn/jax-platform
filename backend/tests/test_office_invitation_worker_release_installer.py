@@ -105,9 +105,10 @@ fi
 python=@SUITE_PYTHON@/bin/$python_name
 case $python_kind in
   suite) ;;
-  # The real interpreter where only root crosses.
+  # The real interpreter where only root crosses: /opt/private above is what keeps the build
+  # user out; a bind shows the mode of its source, not of the directory it covers.
   private)
-    install -d -o root -g root -m 0700 "$tree/opt/private/python"
+    install -d -o root -g root "$tree/opt/private/python"
     mount --bind "$python_prefix" "$tree/opt/private/python"
     mount -o remount,ro,bind "$tree/opt/private/python"
     python=/opt/private/python/bin/$python_name ;;
@@ -272,6 +273,10 @@ def _install(case: SimpleNamespace, *, mode: str, wheelhouse_mode: str = "0755",
     try:
         stdout, stderr = process.communicate(_root_script(), timeout=600)
     except subprocess.TimeoutExpired:
+        if shutil.which("pkill", path=CLEAN_PATH) is None:
+            process.kill()
+            stdout, stderr = process.communicate()
+            pytest.fail(f"the installer did not end in 600 s and pkill is not installed to kill its session:\n{stderr}\n{stdout}")
         subprocess.run([*case.root, "pkill", "-KILL", "-s", str(process.pid)], capture_output=True, check=False)
         stdout, stderr = process.communicate()
         pytest.fail(f"the installer did not end in 600 s and was killed:\n{stderr}\n{stdout}")
@@ -332,7 +337,8 @@ def test_the_install_refuses_a_wheelhouse_the_build_user_cannot_read(case: Simpl
 def test_check_refuses_an_interpreter_the_build_user_cannot_reach(case: SimpleNamespace):
     result = _install(case, mode="check", python="private")
     assert result.rc != 0
-    assert f"build user nobody cannot load the standard library of /opt/private/python/bin/" in result.stderr
+    assert f"build user nobody cannot run /opt/private/python/bin/" in result.stderr
+    assert "or load its standard library" in result.stderr
     assert not _release_written(case)
 
 
@@ -346,7 +352,7 @@ def test_check_refuses_an_interpreter_that_cannot_create_a_venv(case: SimpleName
 def test_check_refuses_an_interpreter_whose_standard_library_the_build_user_cannot_load(case: SimpleNamespace):
     result = _install(case, mode="check", python="no-stdlib")
     assert result.rc != 0
-    assert f"build user nobody cannot load the standard library of {FAKE_PYTHON}" in result.stderr
+    assert f"build user nobody cannot run {FAKE_PYTHON} or load its standard library" in result.stderr
     assert not _release_written(case)
 
 

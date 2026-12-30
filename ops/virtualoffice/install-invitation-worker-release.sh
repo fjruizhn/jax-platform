@@ -72,10 +72,10 @@ check_build_user_reaches_inputs() {
       as_build_user test -r "$path" || refuse "build user $BUILD_USER cannot read the wheelhouse: $path" 1
     fi
   done < <(find "$WHEELHOUSE" -xdev -print0)
-  # --version loads the binary and the libraries it links; the virtual environment is created
-  # with the standard library, and pip runs it as the build user.
+  # The virtual environment is created with the standard library and pip, which imports ssl
+  # even without an index, runs it as the build user: both are asked for before control is ceded.
   "$PYTHON" -I -c 'import venv, ensurepip' >/dev/null 2>&1 || refuse "cannot create a virtual environment with $PYTHON" 1
-  as_build_user "$PYTHON" -I -c 'import encodings, ssl' >/dev/null 2>&1 || refuse "build user $BUILD_USER cannot load the standard library of $PYTHON" 1
+  as_build_user "$PYTHON" -I -c 'import encodings, ssl' >/dev/null 2>&1 || refuse "build user $BUILD_USER cannot run $PYTHON or load its standard library" 1
 }
 
 require_units_stopped() {  # $1: what the run is about to do to the release
