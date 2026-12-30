@@ -211,6 +211,13 @@ print(address, port)
 PY
 ) || { echo 'the Office runtime environment cannot be read' >&2; exit 1; }
 [[ -n $BIND && -n $PORT ]] || { echo 'the Office runtime environment cannot be read' >&2; exit 1; }
+# The installer of the worker release checks its inputs, the build user and the origin before
+# anything is stopped: a refusal here costs a rerun, not an Office at a standstill.  It runs
+# once require_tool has made sure the installer is root's and of the audited mode.  Only a
+# run that reaches step 12 asks: a rollback never does, and --skip-workers skips it.
+if [[ $rollback == 0 && $skip_workers == 0 ]]; then
+  "$WORKER_DIR/install-invitation-worker-release.sh" --check --release "$DELIVERY_ROOT" --revision "$REVISION" --wheelhouse "$WHEELHOUSE" --lock "$WORKER_LOCK" 1>&2 || { echo 'invitation worker check refused; nothing was stopped by this run' >&2; exit 2; }
+fi
 
 on_exit() {
   local status=$?
