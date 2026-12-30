@@ -285,7 +285,10 @@ unit_property() {  # $1 property, $2 unit; the value is left in $property_value
 read_unit() {  # $1 unit
   unit_property ActiveState "$1"; state=$property_value
   unit_property SubState "$1"; sub=$property_value
-  unit_property MainPID "$1"; pid=$property_value
+  unit_property MainPID "$1"
+  # A timer has no process of its own and the manager answers an empty MainPID: that is
+  # the reading of the 0 of a stopped service.  Any other unit answers a number.
+  if [[ $1 == *.timer ]]; then pid=${property_value:-0}; else pid=$property_value; fi
   unit_property Result "$1"; result=$property_value
 }
 # A stop the manager refuses is not a stop, whatever the unit reports next.

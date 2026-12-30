@@ -102,7 +102,12 @@ case $cmd in
     case $property in
       ActiveState) echo "$current" ;;
       SubState) echo "$substate" ;;
-      MainPID) if [[ $unit == axioma-office-backend.service ]]; then backend_pid; else echo 0; fi ;;
+      MainPID)
+        # Like systemd: a unit without a main process of its own, a timer for one,
+        # answers an empty value; a service answers its PID or 0.
+        if [[ $unit == *.timer ]]; then echo
+        elif [[ $unit == axioma-office-backend.service ]]; then backend_pid
+        else echo 0; fi ;;
       Result) echo "$result" ;;
       *) echo "fake: unexpected property $property" >&2; exit 2 ;;
     esac ;;
