@@ -3894,9 +3894,10 @@ jobs:
           #   sin DB (JAX_CI_MIN_PASSED 2934 -> 2935). El runner confirma el absoluto.
           # 4863 -> 4866 (arreglo del activador de la Oficina: MainPID vacio del temporizador, OP 531, 2026-12-30): +3 en
           #   tests/test_office_unit_properties_systemd.py, leidas del systemd real del runner (un temporizador contesta un
-          #   MainPID vacio; un servicio corriendo, su PID; las cuatro propiedades que lee el activador). El doble de systemctl
-          #   del e2e se hace fiel al gestor y read_unit normaliza el vacio a 0; test_office_pair_activation_e2e queda en 59.
-          #   Con DB y sin DB (JAX_CI_MIN_PASSED 2935 -> 2938). Medido archivo por archivo; el runner confirma el absoluto.
+          #   MainPID vacio; un servicio corriendo, su PID; las cuatro propiedades que lee el activador). El doble de
+          #   systemctl del e2e se hace fiel al gestor y read_unit lee el vacio de un temporizador como 0; el e2e queda
+          #   en 59. Con DB y sin DB (JAX_CI_MIN_PASSED 2935 -> 2938). Medido archivo por archivo; el runner confirma el
+          #   absoluto.
           PISO_PASSED = 4866
           MAX_SKIPS = 1
 
@@ -5041,11 +5042,11 @@ jobs:
       #   subieron; el delta propio de la rama es +110 (el mismo detalle que en PISO_PASSED). El runner confirma el absoluto.
       # 2934 -> 2935 (#258, item 14 de la fase 0, OP 531, 2026-12-29): el corredor confirmo 2934 sobre 62379e8f (corrida
       #   52612703705, backend-tests-no-db: colectados=4867 passed=2934 skipped=1933 failed=0, piso respetado). +1 textual del
-          #   runbook (el recibo mas reciente de la revision; test_office_pair_install 20 -> 21). El runner confirma el absoluto.
-          # 2935 -> 2938 (arreglo del activador de la Oficina: MainPID vacio del temporizador, OP 531, 2026-12-30): +3 en
-          #   tests/test_office_unit_properties_systemd.py contra el systemd real del runner, sin DB ni saltos (el mismo +3 que en
-          #   PISO_PASSED). Medido archivo por archivo (3 passed; test_office_pair_activation_e2e 59 -> 59). El runner confirma.
-          JAX_CI_MIN_PASSED: "2938"
+      #   runbook (el recibo mas reciente de la revision; test_office_pair_install 20 -> 21). El runner confirma el absoluto.
+      # 2935 -> 2938 (arreglo del activador de la Oficina: MainPID vacio del temporizador, OP 531, 2026-12-30): +3 en
+      #   tests/test_office_unit_properties_systemd.py contra el systemd real del runner, sin DB ni saltos (el mismo +3 que en
+      #   PISO_PASSED). Medido archivo por archivo (3 passed; test_office_pair_activation_e2e 59 -> 59). El runner confirma.
+      JAX_CI_MIN_PASSED: "2938"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
