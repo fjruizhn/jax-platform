@@ -226,7 +226,14 @@ echo "new in $4" > "$helpers/axioma-office-db-backup"
 printf '# upgraded by %s\n' "$4" >> "$units/axioma-office-migrate.service"
 """
 
-FAKE_WORKER_RELEASE = _record("worker-release") + r"""[[ $1 == --release && $3 == --revision && $5 == --wheelhouse && $7 == --lock && $# -eq 8 ]] || { echo "fake worker installer: unexpected arguments: $*" >&2; exit 9; }
+# Like the real one, --check answers and leaves the release alone: the activation runs it
+# before it stops anything, and a refusal there must cost nothing.
+FAKE_WORKER_RELEASE = _record("worker-release") + r"""if [[ $1 == --check ]]; then
+  [[ $2 == --release && $4 == --revision && $6 == --wheelhouse && $8 == --lock && $# -eq 9 ]] || { echo "fake worker installer: unexpected arguments: $*" >&2; exit 9; }
+  if [[ ${JAX_OFFICE_PAIR_TEST_WORKER_CHECK_REFUSED:-} == 1 ]]; then echo 'simulated worker check refusal' >&2; exit 1; fi
+  exit 0
+fi
+[[ $1 == --release && $3 == --revision && $5 == --wheelhouse && $7 == --lock && $# -eq 8 ]] || { echo "fake worker installer: unexpected arguments: $*" >&2; exit 9; }
 if [[ ${JAX_OFFICE_PAIR_TEST_WORKER_FAILS:-} == release ]]; then echo 'simulated worker installer failure' >&2; exit 1; fi
 # The real installer sets the previous release aside and publishes a manifest naming the revision.
 mv -T "$2" "$2.previous.$(date +%s)"
@@ -697,7 +704,7 @@ def test_activation_calls_every_installer_with_the_office_arguments_in_order(box
     assert result.stdout.splitlines()[1:] == [f"Office pre-upgrade backup receipt: {backup_dir}/receipt.json"]
     assert calls[_position(calls, "axioma-office-base-install")] == [
         str(box.base_install), "--source", str(box.source), "--revision", "b" * 40, "--phase", "upgrade"]
-    release_install = _position(calls, "install-invitation-worker-release.sh")
+    release_install = _position(calls, "install-invitation-worker-release.sh", "--release")
     assert calls[release_install] == [
         str(box.worker_release), "--release", str(root / "axioma-office-dedicated-delivery"), "--revision", "b" * 40,
         "--wheelhouse", str(wheelhouse), "--lock", str(box.source / "ops" / "virtualoffice" / "worker-requirements.lock")]
@@ -1107,6 +1114,66 @@ def test_rollback_without_the_wheelhouse_flag_is_accepted_and_reads_no_wheelhous
     result = box.activate(skip_workers=False, extra=["--rollback"], timer_active=False)
     _assert_rollback_completed(box, result)
     _assert_rollback_ran_no_worker_installer(box)
+
+
+# The activator asks the installer of the worker release, in step 1, whether it would build:
+# its --check is read-only, so what it refuses costs nothing a rerun has to undo.
+
+
+def _worker_release_calls(box: Box) -> list[list[str]]:
+    """Every call of the worker release installer, its check included, in order."""
+    return [call for call in box.calls() if call[0] == str(box.worker_release)]
+
+
+@requires_sudo
+def test_the_worker_installer_is_checked_before_anything_is_stopped(box):
+    wheelhouse = box.work / "wheelhouse"
+    wheelhouse.mkdir()
+    result = box.activate(skip_workers=False, extra=["--worker-wheelhouse", str(wheelhouse)])
+    assert result.returncode == 0, result.stderr
+    calls = box.calls()
+    check = _position(calls, "install-invitation-worker-release.sh", "--check")
+    assert calls[check] == [
+        str(box.worker_release), "--check", "--release", str(box.root.resolve() / "axioma-office-dedicated-delivery"),
+        "--revision", "b" * 40, "--wheelhouse", str(wheelhouse), "--lock", str(box.source / "ops" / "virtualoffice" / "worker-requirements.lock")]
+    # Nothing that changes a unit comes before it, and the build at step 12 repeats its arguments.
+    assert not any(call[0] == str(box.systemctl) and call[1] != "show" for call in calls[:check])
+    install = _position(calls, "install-invitation-worker-release.sh", "--release")
+    assert _position(calls, "/systemctl", "stop") < install
+    assert calls[install] == calls[check][:1] + calls[check][2:]
+
+
+@requires_sudo
+def test_a_refused_worker_check_stops_nothing(box):
+    wheelhouse = box.work / "wheelhouse"
+    wheelhouse.mkdir()
+    result = box.activate(skip_workers=False, extra=["--worker-wheelhouse", str(wheelhouse)],
+                          JAX_OFFICE_PAIR_TEST_WORKER_CHECK_REFUSED="1")
+    assert result.returncode == 2
+    # The installer's cause, then the line of the activator.
+    assert result.stderr.splitlines()[-2:] == ["simulated worker check refusal",
+                                               "invitation worker check refused; nothing was stopped by this run"]
+    assert box.calls() == [[str(box.worker_release), "--check"]]
+    assert not box.stopped_anything() and not box.journal_exists()
+    assert box.selection()["jax_platform_revision"] == "a" * 40
+
+
+@requires_sudo
+def test_the_worker_check_is_skipped_for_a_rollback_and_without_workers(box):
+    wheelhouse = box.work / "wheelhouse"
+    wheelhouse.mkdir()
+    assert box.activate(skip_workers=False, extra=["--worker-wheelhouse", str(wheelhouse)],
+                        JAX_OFFICE_PAIR_TEST_MIGRATION_FAILS="1").returncode == 1
+    # The rollback of the runbook: the same command with --rollback, wheelhouse and all.  It never
+    # reaches step 12, so nothing is asked of the installer it would not run.
+    box.reset_calls()
+    result = box.activate(skip_workers=False, extra=["--worker-wheelhouse", str(wheelhouse), "--rollback"], timer_active=False)
+    _assert_rollback_completed(box, result)
+    _assert_rollback_ran_no_worker_installer(box)
+    # A forward activation that installs no worker has no build to ask about either.
+    box.reset_calls()
+    assert box.activate(extra=["--worker-wheelhouse", str(wheelhouse)]).returncode == 0
+    assert _worker_release_calls(box) == []
 
 
 # Final review wave, T4-1 and T4-2: the two refusals that came without a protocol or came too late.
