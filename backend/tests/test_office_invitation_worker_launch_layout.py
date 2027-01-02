@@ -25,6 +25,32 @@ def test_worker_release_installer_requires_an_exact_revision():
     assert "--hash=sha256:" in lock.read_text(encoding="utf-8")
 
 
+def test_worker_release_installer_feeds_pip_the_archived_lock_and_names_its_check():
+    installer = ROOT / "ops" / "virtualoffice" / "install-invitation-worker-release.sh"
+    completed = subprocess.run(["bash", str(installer), "--help"], text=True, capture_output=True, check=False)
+    assert completed.returncode == 0 and "--check" in completed.stdout
+    source = installer.read_text(encoding="utf-8")
+    code = [line for line in source.splitlines() if not line.lstrip().startswith("#")]
+    # pip runs as the build user, who may not cross the operator's directories: it reads the
+    # lock the installer extracts from the audited revision, never the one it was given.
+    assert not any('-r "$LOCK"' in line for line in code)
+    assert '--require-hashes --no-deps -r "$release_lock"' in source
+
+
+def test_activator_checks_the_worker_installer_before_it_stops_anything():
+    activator = (ROOT / "ops" / "virtualoffice" / "activate-office-pair-release.sh").read_text(encoding="utf-8")
+    lines = activator.splitlines()
+    checks = [number for number, line in enumerate(lines) if (
+        'install-invitation-worker-release.sh" --check --release "$DELIVERY_ROOT" --revision "$REVISION"'
+        ' --wheelhouse "$WHEELHOUSE" --lock "$WORKER_LOCK" 1>&2') in line]
+    assert len(checks) == 1
+    check = checks[0]
+    # Only a run that reaches step 12 asks: the gate of the wheelhouse, and step 1, before any stop.
+    assert lines[check - 1] == "if [[ $rollback == 0 && $skip_workers == 0 ]]; then"
+    assert "invitation worker check refused; nothing was stopped by this run" in lines[check]
+    assert check < next(number for number, line in enumerate(lines) if line.startswith("# 6. The mail timer first"))
+
+
 def test_systemd_unit_uses_the_immutable_worker_release():
     unit = (ROOT / "ops" / "virtualoffice" / "invitation-worker.service").read_text(encoding="utf-8")
     assert "WorkingDirectory=/opt/axioma-office-invitation-worker/backend" in unit

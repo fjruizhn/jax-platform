@@ -3898,7 +3898,16 @@ jobs:
           #   contesta lo mismo que el gestor), y +1 en el e2e: un servicio que contesta un MainPID vacio no se lee como
           #   parado (el e2e queda en 60). Con DB y sin DB (JAX_CI_MIN_PASSED 2935 -> 2940). Medido archivo por archivo; el
           #   runner confirma el absoluto.
-          PISO_PASSED = 4868
+          # 4868 -> 4882 (instalador del trabajador: privilegios del usuario de construccion y --check antes de parar, OP 531,
+          #   2026-12-30): +9 en tests/test_office_invitation_worker_release_installer.py (el instalador real como raiz, sin
+          #   DB ni saltos: los 5 de la entrega y 4 que pide la auditoria -- la instalacion tambien pregunta al usuario de
+          #   construccion, y el interprete que no crea un venv, al que ese usuario no llega o cuya biblioteca estandar no
+          #   carga), +3 en el e2e (el --check antes de la primera parada, su negativa no para nada y no se corre con
+          #   --rollback ni con --skip-workers; el e2e queda en 63) y +2 textuales en
+          #   tests/test_office_invitation_worker_launch_layout.py (5 -> 7). Con DB y sin DB (JAX_CI_MIN_PASSED 2940 -> 2954).
+          #   Medido archivo por archivo (textuales 7 passed; instalador 9 en contenedor privilegiado; e2e 63 colectados, pide
+          #   raiz). El runner confirma.
+          PISO_PASSED = 4882
           MAX_SKIPS = 1
 
           print(f"colectados={total} passed={passed} skipped={skip} "
@@ -5047,7 +5056,12 @@ jobs:
       #   tests/test_office_unit_properties_systemd.py contra el systemd real del runner, sin DB ni saltos (la cuarta ata el
       #   doble del e2e a la respuesta del gestor), y +1 en el e2e (un servicio que contesta un MainPID vacio no se lee como
       #   parado); el mismo +5 que en PISO_PASSED. Medido archivo por archivo (4 passed; e2e 59 -> 60). El runner confirma.
-      JAX_CI_MIN_PASSED: "2940"
+      # 2940 -> 2954 (instalador del trabajador: privilegios del usuario de construccion y --check antes de parar, OP 531,
+      #   2026-12-30): +9 en tests/test_office_invitation_worker_release_installer.py (raiz por sudo -n, sin DB ni saltos),
+      #   +3 en el e2e (63) y +2 textuales en tests/test_office_invitation_worker_launch_layout.py (5 -> 7); el mismo +14 que
+      #   en PISO_PASSED. Medido archivo por archivo (textuales 7 passed; instalador 9 en contenedor privilegiado; e2e 63
+      #   colectados, pide raiz). El runner confirma.
+      JAX_CI_MIN_PASSED: "2954"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5

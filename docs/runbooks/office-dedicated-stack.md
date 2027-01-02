@@ -262,12 +262,23 @@ Sin red, el punto 1 no se puede repetir: sirve el directorio
 —si hay más de uno, el que pase la comprobación siguiente— y comprobar que
 sigue en `SHA`: `sudo env GIT_NO_REPLACE_OBJECTS=1 git -C "$SOURCE" rev-parse HEAD`
 tiene que imprimir exactamente `SHA`. `MEASURED_HOST` se mide como en el punto 1.
+Sin red, la activación se niega antes de detener nada: en el paso 1 el activador
+comprueba al instalador del release de los trabajadores
+(`install-invitation-worker-release.sh --check`), y esa comprobación descarga la
+revisión del origen. Antes esa descarga ocurría con la Oficina ya detenida, en
+el paso 12.
 
 **1 · Requisitos.** `SHA` es el commit nuevo con CI verde y veredicto Sol sobre
 ese mismo SHA. `SOURCE` se prepara como en la §1 y además se extrae su árbol:
 el activador ejecuta desde ahí los instaladores de los trabajadores y el guion
-del temporizador de correo, que tienen que ser archivos reales. `MEASURED_HOST`
-se mide como en la §3.
+del temporizador de correo, que tienen que ser archivos reales. `$SOURCE` puede
+quedarse sólo para root (el `mktemp -d` de abajo lo crea `0700`): el instalador
+del release de los trabajadores construye desde la revisión que descarga del
+origen y lee su propio lock archivado, así que pip, que corre como el usuario
+de construcción, no depende de los permisos del directorio del operador. Antes
+de detener nada, el activador verifica a ese instalador con su modo `--check`,
+con el wheelhouse del punto 5 y el lock de `$SOURCE`: si se niega, imprime la
+causa y no se detiene nada. `MEASURED_HOST` se mide como en la §3.
 
 ```bash
 set -euo pipefail
@@ -557,7 +568,10 @@ del release que estaba activo antes. La vuelta atrás, que ya es ese camino,
 imprime solo la causa. Las negativas de antes de esa lectura no llevan esa
 línea, porque el guion todavía no sabe de qué release es el diario: son las
 de los pasos 1 y 2 (una herramienta ausente o insegura, un `runtime.env` que
-no pasa, el cerrojo de activación, que sale con `nothing was stopped by this run`)
+no pasa, la comprobación del instalador del release de los trabajadores, que
+imprime la causa del instalador y después
+`invitation worker check refused; nothing was stopped by this run`, el cerrojo
+de activación, que sale con `nothing was stopped by this run`)
 y las primeras del paso 3 (`a rollback was interrupted; rerun with --rollback`,
 que ya nombra su propia vuelta, y `the activation journal cannot be read`).
 Un cerrojo que no se toma después de la parada (el de runtime, cuando un
@@ -887,10 +901,13 @@ Si quedó apagado, se repone en el orden del paso 12 del activador: primero el
 release de los trabajadores (con `--skip-workers` nunca se instaló, y las dos
 compuertas siguientes se niegan mientras su manifest nombre otra revisión),
 después el runtime de entrega y al final el temporizador. `WHEELHOUSE` es el del
-punto 5:
+punto 5. La primera línea es el `--check` que el activador corre en su paso 1:
+pregunta al usuario de construcción lo que la instalación le pedirá y no toca
+nada; si se niega, su causa sale antes de que nada cambie.
 
 ```bash
 set -euo pipefail
+sudo "$SOURCE/ops/virtualoffice/install-invitation-worker-release.sh" --check --release /opt/axioma-office-dedicated-delivery --revision "$SHA" --wheelhouse "$WHEELHOUSE" --lock "$SOURCE/ops/virtualoffice/worker-requirements.lock"
 sudo "$SOURCE/ops/virtualoffice/install-invitation-worker-release.sh" --release /opt/axioma-office-dedicated-delivery --revision "$SHA" --wheelhouse "$WHEELHOUSE" --lock "$SOURCE/ops/virtualoffice/worker-requirements.lock"
 sudo "$SOURCE/ops/virtualoffice/install-office-delivery-runtime.sh" --source "$SOURCE" --revision "$SHA"
 sudo "$SOURCE/ops/virtualoffice/enable-office-delivery-timer.sh" --source "$SOURCE" --revision "$SHA"
